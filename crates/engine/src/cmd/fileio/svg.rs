@@ -39,7 +39,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "images",
         ty: "string",
         default: "\"embed\"",
-        description: "embed (data: URIs) | link (linked images keep their file; embedded ones are written next to the SVG, or returned as `linked`)",
+        description: "embed (data: URIs) | link (images and warped pieces keep their source files when they reuse the original pixels. SVG writes embedded or generated image data next to the SVG or returns it as `linked`).",
     },
     FormatOption {
         name: "objectIds",
@@ -47,14 +47,25 @@ pub const OPTIONS: &[FormatOption] = &[
         default: "\"layerNames\"",
         description: "layerNames (readable ids from names) | minimal (only referenced ids) | unique (content-hashed prefix on every id and class)",
     },
-    FormatOption { name: "decimals", ty: "integer", default: "3", description: "coordinate precision, 1–7 decimal places" },
+    FormatOption {
+        name: "decimals",
+        ty: "integer",
+        default: "3",
+        description: "coordinate precision, 1–7 decimal places; positive root width/height and viewBox size stay positive",
+    },
     FormatOption { name: "minify", ty: "boolean", default: "false", description: "no XML declaration, indentation or line breaks" },
     FormatOption { name: "responsive", ty: "boolean", default: "false", description: "no width/height: the SVG scales to its container" },
+    FormatOption {
+        name: "units",
+        ty: "string",
+        default: "null",
+        description: "override the document unit for width and height: document (follow the document unit; a document in points writes bare numbers unless it was opened from an SVG sized in pt; Preserve Editing also infers this from a pt root and retains it for responsive SVGs) | px (bare numbers, one per point) | pt | mm | cm | in; omit to follow the document on export or use the save default, not null (the viewBox stays in points; not with responsive)",
+    },
     FormatOption {
         name: "preserveEditing",
         ty: "boolean",
         default: "false",
-        description: "embed the native document in <metadata> so VectorCraft reopens the SVG with nothing lost",
+        description: "embed the native document in <metadata> so VectorCraft reopens the SVG with nothing lost; plain-art import restores units and retained ruler guides when edits outside metadata make the native document stale or it cannot be read, an angled guide at its angle with the root transform applied to its line; pixel documents with no retained guides omit settings when the root reopens in pixels; one artboard omits other artboards' guides, and all-art output restores artboard guides as canvas guides for multiple artboards",
     },
     FormatOption {
         name: "metadata",
@@ -121,7 +132,7 @@ pub fn options_map(p: &Value) -> Result<Map<String, Value>, String> {
     let mut m = Map::new();
     let Some(o) = p.as_object() else { return Ok(m) };
     for opt in OPTIONS.iter().filter(|opt| opt.name != "svg") {
-        if let Some(v) = o.get(opt.name).filter(|v| !v.is_null()) {
+        if let Some(v) = o.get(opt.name).filter(|v| opt.name == "units" || !v.is_null()) {
             m.insert(opt.name.into(), v.clone());
         }
     }
@@ -204,7 +215,7 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool) -> Result<Enco
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
     let doc = &*filled;
     // A chosen artboard's file holds the art over it; otherwise the file holds all of it.
-    let regions: Option<Vec<vectorcraft_geom::Rect>> =
+    let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
     // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.

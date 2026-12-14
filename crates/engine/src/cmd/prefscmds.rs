@@ -82,6 +82,16 @@ pub const UNITS: &[(&str, &str)] = &[
     ("yards", "Yards"),
     ("feet", "Feet"),
 ];
+/// The Type preference and workspace choices, including the unit for Japanese font sizes.
+pub const TYPE_UNITS: &[(&str, &str)] = &{
+    let mut out = [(Unit::Q.key(), Unit::Q.label()); UNITS.len() + 1];
+    let mut i = 0;
+    while i < UNITS.len() {
+        out[i] = UNITS[i];
+        i += 1;
+    }
+    out
+};
 /// What Units › East Asian Type offers, as (`Unit::key`, `Unit::label`): [`Unit::EAST_ASIAN`].
 pub const EAST_ASIAN_UNITS: &[(&str, &str)] = &{
     let mut out = [("", ""); Unit::EAST_ASIAN.len()];
@@ -158,11 +168,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleStrokes", "General", "Options", "Scale Strokes & Effects", bool),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
+    p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
+    p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
     p!("holdShortcuts", "General", "Options", "Hold Shortcuts", bool),
     p!("keyHoldDelay", "General", "Options", "Hold Shortcut Delay", num(0.2, 1.0, "s")),
+    p!("escapeDeselects", "General", "Options", "Escape Deselects", bool),
     p!("boundingBoxWhileMovingAndDrawing", "General", "Options", "Show Bounding Box While Moving and Drawing", bool),
     // Selection & Anchor Display
     p!("selectionTolerance", "Selection & Anchor Display", "Selection", "Tolerance", num(1.0, 8.0, "px")),
@@ -174,10 +187,19 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("touching", "Touching"), ("enclosed", "Fully Enclosed"), ("directional", "Drag Direction")])
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
+    p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Command Click to Select Objects Behind", bool),
+    p!(
+        "keepDrawingToolDuringSelectionHold",
+        "Selection & Anchor Display",
+        "Selection",
+        "Switch Selection Tools keeps the drawing tool during a Cmd/Ctrl hold",
+        bool
+    ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
+    p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Size", int(1, 7)),
     p!(
         "handleStyle",
@@ -218,6 +240,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typeSelectionByPathOnly", "Type", "Options", "Type Object Selection by Path Only", bool),
     p!("fontNamesInEnglish", "Type", "Options", "Show Font Names in English", bool),
     p!("autoSizeAreaType", "Type", "Options", "Auto Size New Area Type", bool),
+    p!("keepPointTypeInPlace", "Type", "Options", "Keep Point Type in Place When Changing Alignment", bool),
     p!("fontPreview", "Type", "Options", "Enable in-menu font previews", bool),
     p!("fontSamplesOnWhite", "Type", "Options", "Show samples on white", bool),
     p!("fontPreviewSize", "Type", "Options", "Font Preview Size", choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])),
@@ -232,7 +255,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Units
     p!("unitsGeneral", "Units", "", "General", choice(UNITS)),
     p!("unitsStroke", "Units", "", "Stroke", choice(UNITS)),
-    p!("unitsType", "Units", "", "Type", choice(UNITS)),
+    p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
@@ -272,6 +295,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
+    p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
@@ -369,16 +393,26 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("darkGray", "Dark Gray")
         ])
     ),
+    p!("showArtboardShadows", "User Interface", "", "Show Artboard Shadows", bool),
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
+    p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
+    p!("regularWidthTabTitles", "User Interface", "", "Regular-width Tab Titles", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),
     p!("scaleCursorWithUi", "User Interface", "UI Scaling", "Scale Cursor Proportional to UI", bool),
     // `auto` or a language code the shell registers (`zh-hant`); the shell shows it as a dropdown.
     p!("interfaceLanguage", "User Interface", "Language", "Language", text),
+    p!(
+        "uiDirection",
+        "User Interface",
+        "Language",
+        "Direction",
+        choice(&[("language", "Language"), ("ltr", "Left to Right"), ("rtl", "Right to Left")])
+    ),
     // Performance
     p!("gpuPerformance", "Performance", "GPU Performance", "GPU Performance", bool),
     p!("animatedZoom", "Performance", "GPU Performance", "Animated Zoom", bool),
@@ -400,6 +434,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
     p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use fonts embedded in imported PDFs", bool),
+    p!("svgImportStandardSizing", "File Handling", "Files", "Use standard sizing when opening SVG files", bool),
+    p!("smoothBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images", bool),
     p!("antiAliasedBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images in Pixel Preview", bool),
     p!(
         "updateLinks",
@@ -437,6 +473,16 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("overrideCharColor", "Type", "Graphic Styles", "Override Character Color", bool),
     // Object → Pattern → Tile Edge Color
     p!("patternTileEdgeColor", "Guides & Grid", "Pattern Editing", "Tile Edge Color", color),
+    p!("transparencyGridOverride", "Guides & Grid", "Transparency Grid", "Override Per-Document Transparency Grid Settings", bool),
+    p!(
+        "transparencyGridSize",
+        "Guides & Grid",
+        "Transparency Grid",
+        "Grid Size",
+        choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])
+    ),
+    p!("transparencyGridColor1", "Guides & Grid", "Transparency Grid", "Grid Color 1", color),
+    p!("transparencyGridColor2", "Guides & Grid", "Transparency Grid", "Grid Color 2", color),
     // Object → Create Trim Marks, Effect → Crop Marks
     p!("japaneseCropMarks", "General", "Options", "Use Japanese Crop Marks", bool),
     // Appearance panel menu
@@ -822,12 +868,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Preference",
             [],
             None,
-            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked)",
+            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles",
             always,
             set
         ),
-        cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out or null) to defaults; an unknown category or one that is not a string is an error", always, reset),
-        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null", always, list),
+        cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out) to defaults; an unknown category or one that is not a string is an error", always, reset),
+        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]", always, list),
         cmd!(
             query "prefs.export",
             "Export Preferences",
@@ -842,7 +888,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step → {imported: count}",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
             always,
             import
         ),
@@ -929,6 +975,10 @@ fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, Stri
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    import_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+}
+
+pub(crate) fn import_with_tab_title_face(s: &mut Session, p: &Value, face_embedded: bool) -> Result<Value> {
     const C: &str = "prefs.import";
     let too_large = || bad(C, "the file is larger than 1 MB");
     let bytes = match (text_param(p, "path", C)?, text_param(p, "data", C)?) {
@@ -944,7 +994,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad(C, e))?;
     s.apply_prefs(next);
-    Ok(json!({ "imported": values.len() }))
+    let key = "regularWidthTabTitles";
+    let mut out = json!({ "imported": values.len() });
+    if values.contains_key(key)
+        && s.prefs.regular_width_tab_titles
+        && let Some(warning) = tab_title_warning(key, face_embedded)
+    {
+        out["warnings"] = json!([warning]);
+    }
+    Ok(out)
 }
 
 /// The preferences as `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show them to the
@@ -984,7 +1042,20 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// The warning `prefs.set`, `prefs.list`, and `prefs.import` give for `key` when it cannot take effect: Regular-width Tab Titles on a
+/// build that does not embed the condensed tab-title face (`face_embedded` false), whose tab titles already draw in the
+/// label's semibold face.
+fn tab_title_warning(key: &str, face_embedded: bool) -> Option<&'static str> {
+    (key == "regularWidthTabTitles" && !face_embedded)
+        .then_some("regularWidthTabTitles is stored but does not change tab titles: this build does not embed the condensed tab-title font.")
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
+    set_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+}
+
+/// `prefs.set` with `face_embedded` saying whether the build embeds the condensed tab-title face.
+pub(crate) fn set_with_tab_title_face(s: &mut Session, p: &Value, face_embedded: bool) -> Result<Value> {
     let mut values = p.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
     if let Some(k) = str_param(p, "key") {
         values.insert(k.to_string(), p.get("value").cloned().ok_or_else(|| bad("prefs.set", "missing `value`"))?);
@@ -1005,7 +1076,13 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         s.set_document_units(s.default_units())?;
     }
     let all = shown_prefs(&s.prefs);
-    Ok(Value::Object(values.keys().map(|k| (k.clone(), all[k.as_str()].clone())).collect()))
+    let mut out: serde_json::Map<String, Value> = values.keys().map(|k| (k.clone(), all[k.as_str()].clone())).collect();
+    // A preference that this build cannot show is still stored; the reply says so beside the values.
+    let warnings: Vec<&str> = values.keys().filter_map(|k| tab_title_warning(k, face_embedded)).collect();
+    if !warnings.is_empty() {
+        out.insert("warnings".into(), json!(warnings));
+    }
+    Ok(Value::Object(out))
 }
 
 fn reset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1023,7 +1100,11 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "prefs": shown_prefs(&s.prefs) }))
 }
 
-fn list(s: &mut Session, _: &Value) -> Result<Value> {
+fn list(s: &mut Session, p: &Value) -> Result<Value> {
+    list_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+}
+
+pub(crate) fn list_with_tab_title_face(s: &mut Session, _: &Value, face_embedded: bool) -> Result<Value> {
     let all = shown_prefs(&s.prefs);
     Ok(Value::Array(
         PREF_SPECS
@@ -1056,6 +1137,9 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
                     }
                     PrefKind::Color => o["kind"] = json!("color"),
                     PrefKind::Text => o["kind"] = json!("text"),
+                }
+                if let Some(warning) = tab_title_warning(sp.key, face_embedded) {
+                    o["warnings"] = json!([warning]);
                 }
                 o
             })

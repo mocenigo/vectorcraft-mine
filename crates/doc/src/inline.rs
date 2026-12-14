@@ -6,8 +6,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 
-use vectorcraft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect};
 
+use crate::dependencies::dependency_order as components;
 use crate::symbols::SymbolNames;
 use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
 
@@ -413,67 +414,6 @@ impl InlineGraph {
     }
 }
 
-/// The nodes of the graph `edges` (node → the nodes it depends on), each after the nodes it
-/// depends on except within a cycle, and whether each node is on a cycle (a component of more than
-/// one node, or an edge to itself).
-fn components(edges: &[Vec<usize>]) -> (Vec<usize>, Vec<bool>) {
-    const UNSEEN: usize = usize::MAX;
-    let n = edges.len();
-    let (mut index, mut low, mut on_stack) = (vec![UNSEEN; n], vec![0; n], vec![false; n]);
-    let (mut stack, mut order, mut cyclic) = (vec![], Vec::with_capacity(n), vec![false; n]);
-    let mut next = 0;
-    // The nodes being visited, each with the position of its next edge.
-    let mut calls: Vec<(usize, usize)> = vec![];
-    for root in 0..n {
-        if index[root] != UNSEEN {
-            continue;
-        }
-        index[root] = next;
-        low[root] = next;
-        next += 1;
-        stack.push(root);
-        on_stack[root] = true;
-        calls.push((root, 0));
-        while let Some(top) = calls.last_mut() {
-            let v = top.0;
-            if let Some(&w) = edges[v].get(top.1) {
-                top.1 += 1;
-                if index[w] == UNSEEN {
-                    index[w] = next;
-                    low[w] = next;
-                    next += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    calls.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-                continue;
-            }
-            calls.pop();
-            if let Some(&(u, _)) = calls.last() {
-                low[u] = low[u].min(low[v]);
-            }
-            if low[v] == index[v] {
-                let start = order.len();
-                while let Some(w) = stack.pop() {
-                    on_stack[w] = false;
-                    order.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                if order.len() - start > 1 || edges[v].contains(&v) {
-                    for &w in &order[start..] {
-                        cyclic[w] = true;
-                    }
-                }
-            }
-        }
-    }
-    (order, cyclic)
-}
-
 /// The symbols [`Document::inline_cycles`] last found, with the name of each symbol and a weak
 /// pointer to its art. While a weak pointer to an art's allocation is held, nothing else can be at
 /// that address, and the art can't be changed in place (`Arc::get_mut` refuses it and
@@ -667,8 +607,8 @@ mod tests {
     /// and only the groups on the way to it are copied.
     #[test]
     fn resolving_deeply_nested_type_visits_each_node_once() {
+        use craft_geom::Point;
         use std::cell::Cell;
-        use vectorcraft_geom::Point;
 
         let mut t = TextObject::point(Point::ZERO, "Type", crate::CharStyle::default());
         t.runs.push(crate::TextRun::new("", crate::CharStyle::default()));
@@ -727,7 +667,7 @@ mod tests {
     fn stroked(d: &mut Document, r: Rect) -> Arc<Node> {
         use vectorcraft_color::{Color, Paint};
         let look = crate::Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0);
-        Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+        Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
     }
 
     fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Arc<Node> {
@@ -799,7 +739,7 @@ mod tests {
     /// Type showing the symbol named `symbol` inline.
     fn showing(d: &mut Document, symbol: &str) -> Arc<Node> {
         let style = crate::CharStyle::default();
-        let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "Type", style.clone());
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Type", style.clone());
         t.runs.push(crate::TextRun::new("", style));
         t.runs[1].inline = Some(crate::InlineArt { symbol: symbol.into(), scale: 1.0, baseline_shift: 0.0, bounds: None });
         Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))
