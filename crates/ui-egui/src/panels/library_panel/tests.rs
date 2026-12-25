@@ -26,6 +26,7 @@ fn the_swatch_libraries_footer_button_uses_the_interface_language() {
         let mut fixture = Fixture::new(move |ui| crate::panels::swatches::show(&mut app, ui));
         fixture.settle();
         assert!(fixture.by_label(label).is_some(), "missing {locale} Swatch Libraries button name: {label}");
+        assert_eq!(fixture.by_label("Swatch Libraries Menu").is_some(), locale == "en", "only English shows the English name, in {locale}");
     }
 }
 
@@ -214,6 +215,26 @@ fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
     // The selection belongs to its library's panel.
     app.run("window.swatchLibrary", json!({"library": "brights"})).unwrap();
     assert!(selected_names(&app, "library:swatches:brights").is_empty());
+}
+
+/// A library's items are not renamed in its panel, so F2 opens no field on them in any view.
+#[test]
+fn f2_opens_no_rename_field_on_a_library_item() {
+    use craft::ui::contract::Role;
+    use egui::Key;
+
+    for view in ["smallList", "smallThumb"] {
+        let mut app = app();
+        app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+        let id = shown(&app);
+        app.run("ui.libraryPanel", json!({"panel": id, "view": view})).unwrap();
+        let drawn = id.clone();
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |app, ui| show(app, ui, &drawn));
+        panel.click("Clay 1");
+        assert_eq!(selected_names(&panel.app(), &id), ["Clay 1"], "{view}: the click selects the item");
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(!panel.shows_value("Clay 1") && !panel.shows_role("Clay 1", Role::TEXT_INPUT), "{view}: no field opens");
+    }
 }
 
 #[test]
@@ -946,6 +967,21 @@ fn library_panel_builds_its_rows_once_per_library_and_language() {
     assert_eq!(row_builds() - before, 2, "a new UI language builds the rows again, once");
     let painted = crate::tests_labels::shapes_text(&out);
     assert!(painted.lines().any(|l| l == "Argile 1"), "the rebuilt rows are in the new language: {painted}");
+}
+
+#[test]
+fn a_stable_symbol_library_reuses_its_item_wrapper() {
+    use crate::panels::symbols::SymbolLibraries;
+    use vectorcraft_engine::cmd::symbollib;
+
+    let app = app();
+    let id = symbollib::BUILTIN[0].id;
+    let panel = panel_id(SymbolLibraries::KIND, id);
+    let (_, first) = SymbolLibraries::get(&app, id).expect("built-in library");
+    assert!(!first.is_empty());
+    let _ = built_rows::<SymbolLibraries>(&app.ui, &panel, id, &first);
+    let (_, second) = SymbolLibraries::get(&app, id).expect("same library");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
 }
 
 #[test]

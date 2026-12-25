@@ -69,7 +69,7 @@ impl Node {
     pub fn drawn_corners(&self, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
         let flat = match &self.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                let art = symbols.art(symbol).map_or(SYMBOL_SQUARE, |a| a.geometric);
+                let art = symbols.instance_art_box(self, symbol).unwrap_or(SYMBOL_SQUARE);
                 [(art.x0, art.y0), (art.x1, art.y0), (art.x1, art.y1), (art.x0, art.y1)].map(|(x, y)| *xf * Point::new(x, y))
             }
             NodeKind::Text(t) => {
@@ -88,7 +88,7 @@ impl Node {
 
     /// Keep a projection drawing the same picture moved by `a` (the flat art moves by `a` too). An
     /// invertible `a` that the projection cannot follow removes it, and the art is drawn flat.
-    pub(crate) fn transform_projection(&mut self, a: craft_geom::Affine) {
+    pub fn transform_projection(&mut self, a: craft_geom::Affine) {
         if let Some(p) = self.extras_if_any().and_then(|e| e.perspective.as_deref_mut())
             && let Some(h) = p.homography()
             && Homography::affine_is_invertible(a)

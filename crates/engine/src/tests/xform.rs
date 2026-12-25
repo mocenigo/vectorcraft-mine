@@ -27,6 +27,323 @@ fn bounds(s: &Session, id: NodeId) -> Rect {
     s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap()
 }
 
+fn hidden_svg_placement() -> serde_json::Value {
+    // A compact mark and an editable, hidden drawing aid outside its viewBox.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="72" viewBox="0 0 48 72">
+        <g id="motif">
+            <rect width="48" height="72" fill="orange"/>
+            <rect x="180" y="200" width="96" height="144" style="display:none"/>
+        </g>
+        </svg>"#;
+    json!({"name": "hidden-guide.svg", "dataBase64": vectorcraft_format::base64_encode(svg)})
+}
+
+fn placed_svg_paths(s: &Session, id: NodeId) -> (NodeId, NodeId) {
+    let mut paths = Vec::new();
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |node| {
+        if matches!(node.kind, NodeKind::Path { .. }) {
+            paths.push((node.id, node.visible));
+        }
+    });
+    assert_eq!(paths.len(), 2, "the hidden aid stays editable");
+    let mark = paths.iter().find(|(_, visible)| *visible).unwrap().0;
+    let aid = paths.iter().find(|(_, visible)| !visible).unwrap().0;
+    (mark, aid)
+}
+
+#[test]
+fn setting_bounds_of_placed_svg_measures_the_visible_mark() {
+    let params = hidden_svg_placement();
+    for (preview, angle) in [(false, 0), (true, 30)] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        let placed = s.execute("file.place", &params).unwrap();
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        if angle != 0 {
+            s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+        }
+        let (mark, aid) = placed_svg_paths(&s, id);
+        let measure_mark = |s: &Session| s.doc().unwrap().doc.oriented_bounds(&[mark], false).unwrap().rect;
+        let before = measure_mark(&s);
+        s.execute("object.setBounds", &json!({"width": before.width() * 2.0, "proportional": true})).unwrap();
+        let after = measure_mark(&s);
+        assert!((after.width() - 2.0 * before.width()).abs() < 1e-6, "{before:?} -> {after:?}");
+        assert!((after.height() - 2.0 * before.height()).abs() < 1e-6, "{before:?} -> {after:?}");
+
+        let box_after = s.transform_box(&[id]).unwrap().rect;
+        assert!((box_after.width() - after.width()).abs() < 1e-6, "{box_after:?} {after:?}");
+        assert!((box_after.height() - after.height()).abs() < 1e-6, "{box_after:?} {after:?}");
+        if preview {
+            s.execute("object.showAll", &json!({})).unwrap();
+            s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [aid.0], "item": null})).unwrap();
+            s.execute("object.hide", &json!({"ids": [aid.0]})).unwrap();
+            let with_hidden_effect = s.transform_box(&[id]).unwrap().rect;
+            assert_eq!(with_hidden_effect, box_after, "preview art retains the hidden member's visibility");
+        }
+        s.execute("object.showAll", &json!({})).unwrap();
+        assert!(s.transform_box(&[id]).unwrap().rect.width() > box_after.width(), "the revealed aid widens the box");
+    }
+}
+
+#[test]
+fn placing_an_svg_reports_the_size_without_display_none() {
+    let mut s = session();
+    let params = hidden_svg_placement();
+    let info = s.execute("file.place.info", &params).unwrap();
+    let size = [info["width"].as_f64().unwrap(), info["height"].as_f64().unwrap()];
+    for factor in [1.0, 2.0] {
+        let mut params = params.clone();
+        if factor > 1.0 {
+            params["rect"] = json!([32.0, 64.0, size[0] * factor, size[1] * factor]);
+        }
+        let placed = s.execute("file.place", &params).unwrap();
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let (mark, _) = placed_svg_paths(&s, id);
+        let visible = bounds(&s, mark);
+        assert!((visible.width() - size[0] * factor).abs() < 1e-6, "{placed}");
+        assert!((visible.height() - size[1] * factor).abs() < 1e-6, "{placed}");
+        assert!((placed["width"].as_f64().unwrap() - visible.width()).abs() < 1e-6, "{placed}");
+        assert!((placed["height"].as_f64().unwrap() - visible.height()).abs() < 1e-6, "{placed}");
+    }
+}
+
+#[test]
+fn placed_svg_transform_box_leaves_out_a_clip_around_hidden_art() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
+        <defs>
+            <clipPath id="window"><rect x="225" y="155" width="100" height="80"/></clipPath>
+            <clipPath id="inner"><rect x="230" y="160" width="60" height="50"/></clipPath>
+        </defs>
+        <rect x="10" y="10" width="10" height="20"/>
+        <g clip-path="url(#window)">
+            <g clip-path="url(#inner)"><rect x="240" y="170" width="30" height="40" style="display:none"/></g>
+        </g>
+    </svg>"#;
+    let params = json!({"name": "empty-clip.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    for preview in [false, true] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        let placed = s.execute("file.place", &params).unwrap();
+        assert_eq!((placed["width"].as_f64(), placed["height"].as_f64()), (Some(10.0), Some(20.0)), "{placed}");
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let (mut mark, mut clip) = (None, None);
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |node| match node.kind {
+            NodeKind::Path { .. } if node.visible && mark.is_none() => mark = Some(node.id),
+            NodeKind::Group { clip: true, .. } if clip.is_none() => clip = Some(node.id),
+            _ => {}
+        });
+        let (mark, clip) = (mark.unwrap(), clip.unwrap());
+        let placed_box = s.transform_box(&[id]).unwrap().rect;
+        assert_eq!((placed_box.width(), placed_box.height()), (10.0, 20.0), "preview {preview}: the Transform box matches the placed size");
+        assert_eq!(placed_box, bounds(&s, mark), "preview {preview}");
+
+        s.execute("object.setBounds", &json!({"width": 20.0, "proportional": true})).unwrap();
+        let scaled = bounds(&s, mark);
+        assert!((scaled.width() - 20.0).abs() < 1e-6 && (scaled.height() - 40.0).abs() < 1e-6, "preview {preview}: {scaled:?}");
+
+        let frame = s.transform_box(&[clip]).unwrap().rect;
+        let near_frame = |r: Rect| (r.width() - 200.0).abs() < 1e-6 && (r.height() - 160.0).abs() < 1e-6;
+        assert!(near_frame(frame), "preview {preview}: a selected empty clip keeps its frame: {frame:?}");
+        let group = NodeId(s.execute("object.group", &json!({"ids": [clip.0]})).unwrap()["id"].as_u64().unwrap());
+        let group_box = s.transform_box(&[group]).unwrap().rect;
+        assert!(near_frame(group_box), "preview {preview}: a group holding only an empty clip keeps its frame: {group_box:?}");
+    }
+}
+
+#[test]
+fn preview_bounds_include_an_empty_clip_painted_by_its_group() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [group.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [group.0], "index": 0, "color": "#000000", "weight": 4})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [group.0], "join": "round"})).unwrap();
+    let shown = s.transform_box(&[group]).unwrap().rect;
+    assert!(shown.x1 > bounds(&s, clip).x1, "the group strokes the clipping frame: {shown:?}");
+
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    assert_eq!(s.transform_box(&[group]).unwrap().rect, shown);
+    let width = shown.width() * 2.0;
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": width, "proportional": true, "strokes": false})).unwrap();
+    let resized = s.transform_box(&[group]).unwrap().rect;
+    assert!((resized.width() - width).abs() < 1e-6, "the resized preview box is {resized:?}");
+}
+
+#[test]
+fn placing_an_editable_svg_measures_an_empty_clip_painted_by_its_group() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [group.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [group.0], "index": 0, "color": "#000000", "weight": 4})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [group.0], "join": "round"})).unwrap();
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    let shown = s.transform_box(&[group]).unwrap().rect;
+    assert!(shown.x1 > bounds(&s, clip).x1, "the group strokes the clipping frame: {shown:?}");
+
+    let exported = s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap();
+    let mut placing = session();
+    let params = json!({"name": "painted-clip.svg", "dataBase64": exported["dataBase64"]});
+    let placed = placing.execute("file.place", &params).unwrap();
+    // The group's stroke paints along the clipping frame, so the placed size reaches from the mark
+    // at (10, 10) to the frame's far corner at (260, 80).
+    let size = (placed["width"].as_f64().unwrap(), placed["height"].as_f64().unwrap());
+    assert!(size.0 >= 250.0 - 1e-6 && size.1 >= 70.0 - 1e-6, "placed {size:?}, shown {shown:?}");
+    // The natural size that centering and `rect` fitting use measures the same frame.
+    let info = placing.execute("file.place.info", &params).unwrap();
+    let natural = (info["width"].as_f64().unwrap(), info["height"].as_f64().unwrap());
+    assert!(natural.0 >= 250.0 - 1e-6 && natural.1 >= 70.0 - 1e-6, "natural {natural:?}");
+}
+
+#[test]
+fn a_group_fill_or_stroke_at_zero_opacity_paints_no_empty_clip_frame() {
+    // A shown fill or stroke paints the clipping frame, so the box reaches from the mark at
+    // (10, 10) to the frame's far corner at (260, 80). At 0% opacity it paints nothing.
+    let cases = [("fill", 0, (20.0, 30.0)), ("fill", 50, (250.0, 70.0)), ("stroke", 0, (20.0, 30.0)), ("stroke", 50, (250.0, 70.0))];
+    for (paint, opacity, size) in cases {
+        let mut s = session();
+        let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+        let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+        let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+        let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+        let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+        let mut item = json!({"ids": [group.0], "index": 0, "color": "#ff0000", "opacity": opacity});
+        if paint == "fill" {
+            s.execute("appearance.addFill", &json!({"ids": [group.0]})).unwrap();
+        } else {
+            s.execute("appearance.addStroke", &json!({"ids": [group.0]})).unwrap();
+            item["weight"] = json!(4);
+        }
+        s.execute("appearance.setItem", &item).unwrap();
+        s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+        let shown = s.transform_box(&[group]).unwrap().rect;
+        assert_eq!((shown.width(), shown.height()), size, "{paint} at {opacity}%: {shown:?}");
+
+        let exported = s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap();
+        let placed = session().execute("file.place", &json!({"name": "group-paint.svg", "dataBase64": exported["dataBase64"]})).unwrap();
+        assert_eq!((placed["width"].as_f64(), placed["height"].as_f64()), (Some(size.0), Some(size.1)), "{paint} at {opacity}%: {placed}");
+    }
+
+    // With Use Preview Bounds, a stroke on an outer group reaches along the members of a nested
+    // group, and the empty clip in it only when the stroke draws.
+    for (opacity, frame) in [(0, false), (50, true)] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+        let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+        let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+        let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+        let inner = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+        let outer = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("appearance.addStroke", &json!({"ids": [outer.0]})).unwrap();
+        s.execute("appearance.setItem", &json!({"ids": [outer.0], "index": 0, "color": "#ff0000", "weight": 4, "opacity": opacity})).unwrap();
+        s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+        let shown = s.transform_box(&[outer]).unwrap().rect;
+        assert_eq!(shown.x1 > 200.0, frame, "stroke at {opacity}%: {shown:?}");
+        assert!(shown.x1 > 30.0, "stroke at {opacity}%: the mark stays in the box: {shown:?}");
+    }
+}
+
+#[test]
+fn resizing_by_preview_bounds_leaves_out_an_empty_clip_a_zero_opacity_group_stroke_reaches() {
+    // A group with an opacity mask is measured as one part of the fit, with the outer group's
+    // stroke measured along its members. At 0% opacity the stroke paints no frame for the clip.
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let inner = NodeId(s.execute("object.group", &json!({"ids": [mark.0, clip.0]})).unwrap()["id"].as_u64().unwrap());
+    let cover = rect(&mut s, 0.0, 0.0, 300.0, 120.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [inner.0, cover.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [outer.0], "index": 0, "color": "#ff0000", "weight": 4, "opacity": 0})).unwrap();
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    let shown = s.transform_box(&[outer]).unwrap().rect;
+    assert!(shown.x1 < 200.0, "the empty clip stays out of the box: {shown:?}");
+
+    let width = shown.width() * 2.0;
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": width, "height": shown.height(), "proportional": false})).unwrap();
+    let resized = s.transform_box(&[outer]).unwrap().rect;
+    assert!((resized.width() - width).abs() < 1e-6, "the resized preview box is {resized:?}, asked for width {width}");
+
+    // A masked group holding only the empty clip is measured by its editing bounds, and so is the
+    // stroke along it.
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let art = rect(&mut s, 210.0, 40.0, 30.0, 30.0);
+    let mask = rect(&mut s, 200.0, 30.0, 60.0, 50.0);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let inner = NodeId(s.execute("object.group", &json!({"ids": [clip.0]})).unwrap()["id"].as_u64().unwrap());
+    let cover = rect(&mut s, 0.0, 0.0, 300.0, 120.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [inner.0, cover.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [outer.0], "index": 0, "color": "#ff0000", "weight": 4, "opacity": 0})).unwrap();
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    let shown = s.transform_box(&[outer]).unwrap().rect;
+    let width = shown.width() * 2.0;
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": width, "height": shown.height(), "proportional": false, "strokes": false})).unwrap();
+    let resized = s.transform_box(&[outer]).unwrap().rect;
+    assert!((resized.width() - width).abs() < 1e-6, "all hidden: the resized preview box is {resized:?}, asked for width {width} from {shown:?}");
+}
+
+#[test]
+fn preview_bounds_include_a_clip_with_art_from_a_nested_group_stroke() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let mark = rect(&mut s, 10.0, 10.0, 20.0, 30.0);
+    let art = rect(&mut s, 225.0, 55.0, 15.0, 15.0);
+    let inner_mask = rect(&mut s, 220.0, 50.0, 30.0, 30.0);
+    let inner = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, inner_mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let painted = NodeId(s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addStroke", &json!({"ids": [painted.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [painted.0], "index": 0, "color": "#000000", "weight": 4})).unwrap();
+    let outer_mask = rect(&mut s, 200.0, 30.0, 60.0, 70.0);
+    let outer = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [painted.0, outer_mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(s.execute("object.group", &json!({"ids": [mark.0, outer.0]})).unwrap()["id"].as_u64().unwrap());
+    let expected = s.transform_box(&[group]).unwrap().rect;
+    let frame = bounds(&s, outer);
+    assert_eq!((expected.x1, expected.y1), (frame.x1, frame.y1), "the outer clip's frame sets the far edges: {expected:?}");
+
+    s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+    assert_eq!(s.transform_box(&[group]).unwrap().rect, expected);
+}
+
+#[test]
+fn selecting_a_group_mask_keeps_its_overlap_bounds_after_hiding_its_art() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let a = rect(&mut s, 10.0, 40.0, 50.0, 20.0);
+    let b = rect(&mut s, 40.0, 40.0, 50.0, 20.0);
+    let mask = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+    let wrapper = NodeId(s.execute("object.group", &json!({"ids": [clip.0]})).unwrap()["id"].as_u64().unwrap());
+    for preview in [false, true] {
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        let shown = s.transform_box(&[clip]).unwrap().rect;
+        assert!(shown.width() < bounds(&s, mask).width(), "the mask clips to the overlap: {shown:?}");
+        assert_eq!(s.transform_box(&[wrapper]).unwrap().rect, shown, "preview {preview}: wrapper with visible art");
+        s.execute("object.hide", &json!({"ids": [art.0]})).unwrap();
+        assert_eq!(s.transform_box(&[clip]).unwrap().rect, shown, "preview {preview}");
+        assert_eq!(s.transform_box(&[wrapper]).unwrap().rect, shown, "preview {preview}: wrapper with hidden art");
+        s.execute("object.showAll", &json!({})).unwrap();
+    }
+}
+
 fn gesture(s: &mut Session, tool: &str, pts: &[(f64, f64)], mods: Mods) -> Vec<UiRequest> {
     let v = ViewInfo::default();
     s.select_tool(tool, v).unwrap();
@@ -50,6 +367,47 @@ fn close(a: Rect, b: Rect) -> bool {
 
 fn undo_len(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
+}
+
+/// The positions of the anchors of path `id`.
+fn anchor_places(s: &Session, id: NodeId) -> Vec<Point> {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect()
+}
+
+/// `object.setBounds` scales a straight line along the side it has, whole or by its two anchors, in either basis. The
+/// other side has nothing to scale: a size for it changes nothing and adds no undo step, also when rounding leaves the
+/// line a hair off level and the sides are linked.
+#[test]
+fn set_bounds_scales_a_straight_line_along_the_side_it_has() {
+    let near = |got: &[Point], want: &[Point]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.distance(*b) < 1e-9);
+    // Exactly straight, and off by what rounding can leave.
+    for off in [0.0, 1e-12] {
+        for (key, other, ends) in [
+            ("width", "height", [Point::new(50.0, 1.0), Point::new(150.0, 1.0 + off)]),
+            ("height", "width", [Point::new(1.0, 50.0), Point::new(1.0 + off, 150.0)]),
+        ] {
+            for (anchors, basis, proportional) in
+                [false, true].into_iter().flat_map(|a| ["box", "page"].into_iter().flat_map(move |b| [false, true].map(|l| (a, b, l))))
+            {
+                let case = format!("{key}, off by {off}, anchors {anchors}, {basis}, linked {proportional}");
+                let mut s = session();
+                let points = ends.map(|p| json!({"x": p.x, "y": p.y}));
+                let id = NodeId(s.execute("path.create", &json!({"anchors": points, "closed": false})).unwrap()["id"].as_u64().unwrap());
+                if anchors {
+                    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+                }
+                let depth = undo_len(&s);
+                s.execute("object.setBounds", &json!({other: 40, "basis": basis, "reference": 0, "proportional": proportional})).unwrap();
+                assert_eq!(anchor_places(&s, id), ends, "{case}: {other} has nothing to scale");
+                assert_eq!(undo_len(&s), depth, "{case}: no undo step");
+                s.execute("object.setBounds", &json!({key: 160, "basis": basis, "reference": 0, "proportional": proportional})).unwrap();
+                let long = [ends[0], ends[0] + (ends[1] - ends[0]) * 1.6];
+                let got = anchor_places(&s, id);
+                assert!(near(&got, &long), "{case}: {got:?}");
+                assert_eq!(undo_len(&s), depth + 1, "{case}: one undo step");
+            }
+        }
+    }
 }
 
 #[test]
@@ -284,6 +642,109 @@ fn releasing_alt_during_a_drag_moves_the_objects_themselves() {
     drag_at(&mut s, PointerKind::Up, (200.0, 120.0), false);
     assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2, "no copies");
     assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Move"));
+}
+
+/// Sets Preferences › Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released
+/// First.
+fn keep_copy(s: &mut Session, on: bool) {
+    s.execute("prefs.set", &json!({"key": "altDragKeepsCopy", "value": on})).unwrap();
+}
+
+/// With `altDragKeepsCopy` on, a drag of whole objects that has shown a copy goes on copying once
+/// Alt is let go: the original stays, one copy is added at the end of the drag, and Undo takes it
+/// back in one step named Copy. That holds where Alt was down at the press and where it was down
+/// only partway through, for each selection tool. With the preference off (the default), Alt at
+/// the release decides, and the object itself moves.
+#[test]
+fn with_the_preference_on_an_alt_drag_stays_a_copy_once_alt_is_released() {
+    assert!(!session().prefs.alt_drag_keeps_copy, "off by default");
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        for (on, press_alt) in [(true, true), (true, false), (false, true)] {
+            let what = format!("{tool}, on: {on}, Alt at the press: {press_alt}");
+            let (mut s, [a, b, c]) = three_squares();
+            keep_copy(&mut s, on);
+            let (before, from, undo) = (s.doc().unwrap().doc.clone(), bounds(&s, b), undo_len(&s));
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+            drag_at(&mut s, PointerKind::Down, (220.0, 120.0), press_alt);
+            for (y, alt) in [(140.0, press_alt), (170.0, true), (200.0, false)] {
+                drag_at(&mut s, PointerKind::Drag, (220.0, y), alt);
+            }
+            assert_eq!(previewed(&s).1["copy"], json!(on), "{what}");
+            drag_at(&mut s, PointerKind::Up, (220.0, 200.0), false);
+            let moved = s.doc().unwrap().selection.objects.clone();
+            assert_eq!(moved.len(), 1, "{what}");
+            assert!(close(bounds(&s, moved[0]), from + Vec2::new(0.0, 80.0)), "{what}: {:?}", bounds(&s, moved[0]));
+            if on {
+                assert_ne!(moved[0], b, "{what}: the copy is selected");
+                assert_eq!(layer_kids(&s, 0), vec![a, b, moved[0], c], "{what}: one copy");
+                assert!(close(bounds(&s, b), from), "{what}: the original stays");
+            } else {
+                assert_eq!(layer_kids(&s, 0), vec![a, b, c], "{what}: no copy");
+            }
+            assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if on { "Copy" } else { "Move" }), "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(*s.doc().unwrap().doc == *before, "{what}: Undo gives back the document");
+        }
+    }
+}
+
+/// With `altDragKeepsCopy` on, Escape pressed after Alt is let go cancels the copy and leaves
+/// nothing behind, and the next drag, without Alt, moves the object itself.
+#[test]
+fn a_kept_copy_is_canceled_by_escape_and_does_not_reach_the_next_drag() {
+    let v = ViewInfo::default();
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        let (mut s, ids) = three_squares();
+        keep_copy(&mut s, true);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        s.select_tool(tool, v).unwrap();
+        drag_at(&mut s, PointerKind::Down, (220.0, 120.0), true);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 150.0), true);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 180.0), false);
+        assert_eq!(layer_kids(&s, 0).len(), 4, "{tool}: the copy shows");
+        s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+        drag_at(&mut s, PointerKind::Up, (220.0, 180.0), false);
+        assert!(*s.doc().unwrap().doc == *before, "{tool}: Escape leaves nothing");
+        assert_eq!(undo_len(&s), undo, "{tool}: no undo step");
+        drag_at(&mut s, PointerKind::Down, (220.0, 120.0), false);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 200.0), false);
+        drag_at(&mut s, PointerKind::Up, (220.0, 200.0), false);
+        assert_eq!(layer_kids(&s, 0), ids, "{tool}: a move without Alt copies nothing");
+        assert!(close(bounds(&s, ids[1]), Rect::new(200.0, 180.0, 240.0, 220.0)), "{tool}: {:?}", bounds(&s, ids[1]));
+    }
+}
+
+/// With `altDragKeepsCopy` on, turning the bounding box with the Selection tool keeps its copy
+/// whether Alt is let go during the drag or only as the mouse button comes up; the next turn
+/// without Alt turns the object itself.
+#[test]
+fn with_the_preference_on_a_turn_of_the_bounding_box_keeps_its_copy() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for release_during_drag in [false, true] {
+        let mut s = session();
+        keep_copy(&mut s, true);
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+        let before = bounds(&s, a);
+        s.select_tool("selection", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 130.0, 70.0).with_mods(alt), v).unwrap();
+        if release_during_drag {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 60.0), v).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 60.0), v).unwrap();
+        let what = format!("Alt let go during the drag: {release_during_drag}");
+        let copy = s.doc().unwrap().selection.objects[0];
+        assert_eq!(layer_kids(&s, 0), vec![a, copy], "{what}");
+        assert!(close(bounds(&s, a), before), "{what}: the original stays");
+        assert!(box_angle(&s, copy).abs() > 1.0, "{what}: the copy is turned: {}", box_angle(&s, copy));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        turn_box(&mut s, Mods::default(), Mods::default());
+        assert_eq!(layer_kids(&s, 0), vec![a], "{what}: no copy without Alt");
+    }
 }
 
 /// A transform with `copy` of the objects selected when an Alt-drag started, run while the drag is
@@ -557,6 +1018,162 @@ fn an_alt_drag_in_perspective_copies_the_objects_once() {
     }
 }
 
+/// Alt pressed or let go partway through a move in perspective or of a ruler guide names the one undo
+/// step for what the drag did in the end, with `altDragKeepsCopy` on or off.
+#[test]
+fn a_move_in_perspective_or_of_a_guide_is_named_for_whether_it_copied() {
+    // The preference, Alt at each of the three moves (the last also at the release), and whether the drag copies.
+    for (keeps, alts, copied) in [(true, [false, true, false], true), (false, [false, true, true], true), (false, [true, true, false], false)] {
+        let what = format!("keeps: {keeps}, Alt: {alts:?}");
+        let label = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+
+        let (mut s, square) = square_and_group_in_perspective();
+        keep_copy(&mut s, keeps);
+        let [press, moves @ ..] = persp_drag(&s, square, false);
+        s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+        let undo = undo_len(&s);
+        drag_at(&mut s, PointerKind::Down, press, false);
+        for (at, alt) in moves.into_iter().zip(alts) {
+            drag_at(&mut s, PointerKind::Drag, at, alt);
+        }
+        drag_at(&mut s, PointerKind::Up, moves[2], alts[2]);
+        assert_eq!(layer_kids(&s, 0).len(), if copied { 4 } else { 2 }, "{what}: the objects");
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step in perspective");
+        assert_eq!(label(&s).as_deref(), Some(if copied { "Copy in Perspective" } else { "Move in Perspective" }), "{what}");
+
+        let mut s = session();
+        keep_copy(&mut s, keeps);
+        s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let undo = undo_len(&s);
+        drag_at(&mut s, PointerKind::Down, (100.0, 200.0), false);
+        for (x, alt) in [120.0, 140.0, 160.0].into_iter().zip(alts) {
+            drag_at(&mut s, PointerKind::Drag, (x, 200.0), alt);
+        }
+        drag_at(&mut s, PointerKind::Up, (160.0, 200.0), alts[2]);
+        assert_eq!(s.doc().unwrap().doc.ruler_guides().len(), if copied { 2 } else { 1 }, "{what}: the guides");
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step for the guide");
+        assert_eq!(label(&s).as_deref(), Some(if copied { "Copy Guide" } else { "Move Guide" }), "{what}");
+    }
+}
+
+/// With `altDragKeepsCopy` on, a move in perspective whose first previews asked for a copy with the
+/// pointer past the plane's horizon, where none can be made, has shown no copy: with Alt let go, it
+/// moves the objects themselves. A copy shown later in the drag is kept, also when a preview past the
+/// horizon comes after it. The same holds with Real-time Drawing off, whether or not the canvas drew
+/// between the moves.
+#[test]
+fn a_copy_that_could_not_be_shown_is_not_kept_once_alt_is_released() {
+    for real_time in [true, false] {
+        for shown_later in [false, true] {
+            let what = format!("real-time drawing: {real_time}, a copy shown later: {shown_later}");
+            let (mut s, square) = square_and_group_in_perspective();
+            keep_copy(&mut s, true);
+            s.prefs.real_time_drawing = real_time;
+            let [press, moves @ ..] = persp_drag(&s, square, false);
+            let past = (grid(&s).vp_right + 30.0, press.1);
+            s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+            let step = |s: &mut Session, at, alt| drag_at(s, PointerKind::Drag, at, alt);
+            drag_at(&mut s, PointerKind::Down, press, true);
+            step(&mut s, past, true);
+            if real_time {
+                assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none(), "{what}: no copy past the horizon");
+            }
+            step(&mut s, moves[0], false);
+            assert_eq!(previewed(&s).1["copy"], json!(false), "{what}: Alt let go before a copy showed");
+            if shown_later {
+                step(&mut s, moves[1], true);
+                step(&mut s, past, false);
+                step(&mut s, moves[2], false);
+                assert_eq!(previewed(&s).1["copy"], json!(true), "{what}: the copy shown is kept");
+            }
+            drag_at(&mut s, PointerKind::Up, if shown_later { moves[2] } else { moves[0] }, false);
+            assert_eq!(layer_kids(&s, 0).len(), if shown_later { 4 } else { 2 }, "{what}");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if shown_later { "Copy in Perspective" } else { "Move in Perspective" }), "{what}");
+        }
+    }
+}
+
+/// With `altDragKeepsCopy` on, an Alt-drag of a plane widget keeps copying the objects on the plane
+/// once Alt is let go. A plane with no objects on it has shown no copy, so it goes on moving alone.
+#[test]
+fn a_plane_with_no_objects_shows_no_copy_to_keep() {
+    for (attached, want) in [(true, "copy"), (false, "none")] {
+        let (mut s, square) = square_and_group_in_perspective();
+        keep_copy(&mut s, true);
+        if !attached {
+            s.execute("edit.clear", &json!({})).unwrap();
+        }
+        let [press, moves @ ..] = persp_drag(&s, square, true);
+        s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+        drag_at(&mut s, PointerKind::Down, press, true);
+        drag_at(&mut s, PointerKind::Drag, moves[0], true);
+        assert_eq!(previewed(&s).1["objects"], json!("copy"), "objects on the plane: {attached}: Alt asks for copies");
+        drag_at(&mut s, PointerKind::Drag, moves[1], false);
+        assert_eq!(previewed(&s).1["objects"], json!(want), "objects on the plane: {attached}");
+    }
+}
+
+/// With `altDragKeepsCopy` on, a copy that Alt asked for and let go of within one batch of samples was
+/// never on show, so the drag moves the objects, however many such batches it has. That holds whether the
+/// tool's previews in the batch are held (one object selected) or applied one by one (two, except with
+/// the Selection tool), and with Real-time Drawing off. A copy on show since an earlier batch is kept.
+#[test]
+fn a_copy_asked_for_and_let_go_of_in_one_batch_of_samples_is_not_kept() {
+    let v = ViewInfo::default();
+    let at = |kind, y, alt| PointerEvent::new(kind, 220.0, y).with_mods(Mods { alt, ..Mods::default() });
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        for (selected, real_time, shown_before) in [(1, true, false), (2, true, false), (1, false, false), (2, true, true), (1, false, true)] {
+            let what = format!("{tool}, selected: {selected}, real-time drawing: {real_time}, a copy shown before: {shown_before}");
+            let (mut s, [_, b, c]) = three_squares();
+            if selected == 2 {
+                s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+            }
+            keep_copy(&mut s, true);
+            s.prefs.real_time_drawing = real_time;
+            s.select_tool(tool, v).unwrap();
+            s.pointer(&at(PointerKind::Down, 120.0, false), v).unwrap();
+            for batch in [
+                vec![at(PointerKind::Drag, 140.0, shown_before)],
+                vec![at(PointerKind::Drag, 150.0, true), at(PointerKind::Drag, 160.0, false)],
+                vec![at(PointerKind::Drag, 170.0, true), at(PointerKind::Drag, 200.0, false)],
+                vec![at(PointerKind::Up, 200.0, false)],
+            ] {
+                let (fed, r) = s.pointer_samples(&batch, v);
+                r.unwrap();
+                assert_eq!(fed, batch.len(), "{what}: every sample fed");
+            }
+            assert_eq!(layer_kids(&s, 0).len(), if shown_before { 3 + selected } else { 3 }, "{what}");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if shown_before { "Copy" } else { "Move" }), "{what}");
+        }
+    }
+}
+
+/// With Real-time Drawing off, a batch of samples of an Alt-drag measures its queued copy once, and only
+/// with `altDragKeepsCopy` on, until a copy has shown.
+#[test]
+fn a_batch_of_samples_measures_its_queued_copy_once() {
+    let v = ViewInfo::default();
+    let at = |kind, y| PointerEvent::new(kind, 220.0, y).with_mods(Mods { alt: true, ..Mods::default() });
+    for (keeps, want) in [(true, [1, 0]), (false, [0, 0])] {
+        let (mut s, _) = three_squares();
+        keep_copy(&mut s, keeps);
+        s.prefs.real_time_drawing = false;
+        s.select_tool("selection", v).unwrap();
+        s.pointer(&at(PointerKind::Down, 120.0), v).unwrap();
+        let measured = [140.0, 180.0].map(|y| {
+            let before = crate::session::previews_run();
+            let (fed, r) = s.pointer_samples(&[0.0, 5.0, 10.0, 15.0].map(|dy| at(PointerKind::Drag, y + dy)), v);
+            r.unwrap();
+            assert_eq!(fed, 4, "every sample fed");
+            crate::session::previews_run() - before
+        });
+        assert_eq!(measured, want, "keeps: {keeps}");
+    }
+}
+
 /// Each move of an Alt-drag with the Perspective Selection tool leaves the document and the selected
 /// objects that one command with that move's params gives: `perspective.move` for objects and
 /// `perspective.plane.move` for a plane widget. A move with Alt released moves the objects (or the
@@ -762,6 +1379,34 @@ fn two_reflect_clicks_reflect_across_their_line_as_one_undo_step() {
     assert_eq!(children(&s), 1);
 }
 
+/// #12853: with Shift held, the line hovered from the first Reflect click steps to the vertical axis
+/// near the pointer, and the second click reflects the selection across that line in one undo step.
+#[test]
+fn a_second_reflect_click_with_shift_reflects_across_the_hovered_line() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    s.select_tool("reflect", ViewInfo::default()).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        drag_at(&mut s, kind, (300.0, 50.0), false);
+    }
+    let n = undo_len(&s);
+    let shift = Mods { shift: true, ..Mods::default() };
+    let send = |s: &mut Session, kind: PointerKind| s.pointer(&PointerEvent::new(kind, 315.0, 250.0).with_mods(shift), ViewInfo::default()).unwrap();
+    send(&mut s, PointerKind::Move);
+    let line = s.overlays(ViewInfo::default()).into_iter().find_map(|o| match o {
+        vectorcraft_tools::Overlay::Line { a, b, dashed: true, .. } => Some((a, b)),
+        _ => None,
+    });
+    let (from, to) = line.unwrap();
+    assert!((from.x - 300.0).abs() < 1e-9 && (to.x - from.x).abs() < 1e-9 && to.y > from.y, "{from:?} {to:?}");
+    send(&mut s, PointerKind::Down);
+    send(&mut s, PointerKind::Up);
+    assert!(close(bounds(&s, a), Rect::new(400.0, 100.0, 500.0, 150.0)), "{:?}", bounds(&s, a));
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(close(bounds(&s, a), Rect::new(100.0, 100.0, 200.0, 150.0)));
+}
+
 /// Reflect and Shear return an error for an `axis` they don't take, naming it (both also take an
 /// angle, Shear's from -359° to 359°): nothing moves and no undo step is recorded. A null `axis` counts as not given: Reflect
 /// then reflects across the vertical axis and Shear shears along the horizontal one.
@@ -923,6 +1568,17 @@ fn distort_command_maps_corners() {
     assert!(s.execute("object.distort", &json!({"corners": [[0, 0]]})).is_err());
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(close(bounds(&s, a), Rect::new(0.0, 0.0, 100.0, 100.0)));
+}
+
+/// Free Distort warps an object listed twice in `ids` once.
+#[test]
+fn distort_command_warps_an_object_listed_twice_once() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let corners = json!([[0, 0], [200, 0], [200, 200], [0, 200]]);
+    let r = s.execute("object.distort", &json!({"ids": [a.0, a.0], "corners": corners})).unwrap();
+    assert_eq!(r["ids"], json!([a.0]));
+    assert!(close(bounds(&s, a), Rect::new(0.0, 0.0, 200.0, 200.0)), "{:?}", bounds(&s, a));
 }
 
 /// Free Distort warps the art of a linked opacity mask with the object it masks, and one undo puts
@@ -1168,6 +1824,54 @@ fn mesh_create_reports_the_distorted_image_it_skips() {
     assert!(out.get("skipped").is_none(), "{out}");
 }
 
+/// Create Gradient Mesh gives distorted images one cause in `warning`, and lists in `skipped` an
+/// image whose pixels can't be read, a path with no outline and, with `at`, a path outside the
+/// point's reach. Existing meshes are ignored. An `at` of `null` is refused and changes nothing.
+#[test]
+fn mesh_create_reports_every_object_it_leaves() {
+    let mut s = session();
+    let a = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let b = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[30, 0], [70, 0], [100, 100], [0, 100]] })).unwrap();
+    let unread = placed_image(&mut s);
+    let path = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let no_outline = rect(&mut s, 400.0, 100.0, 10.0, 10.0);
+    s.edit("Leave a lone anchor", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(no_outline).unwrap().kind else { panic!("expected a path") };
+        path.subpaths = vec![craft_geom::SubPath::polyline(&[Point::new(400.0, 100.0)], true)];
+        Ok(())
+    })
+    .unwrap();
+    let out = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0, unread.0, path.0, no_outline.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(out["ids"], json!([path.0]), "{out}");
+    let mut ids: Vec<u64> = out["skipped"].as_array().expect("skipped").iter().filter_map(|k| k["id"].as_u64()).collect();
+    ids.sort();
+    let mut want = vec![a.0, b.0, unread.0, no_outline.0];
+    want.sort();
+    assert_eq!(ids, want, "{out}");
+    let warning = out["warning"].as_str().unwrap_or_default();
+    assert_eq!(warning.matches("Perspective Distort or Free Distort").count(), 1, "{warning}");
+    assert!(warning.contains("the image's pixels can't be read"), "{warning}");
+    assert!(warning.contains("the path has no outline a gradient mesh can follow"), "{warning}");
+    let inside = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+    let outside = rect(&mut s, 400.0, 300.0, 10.0, 10.0);
+    let existing_mesh = s.doc().unwrap().doc.node(path).unwrap().clone();
+    let out = s.execute("object.mesh.create", &json!({"ids": [inside.0, outside.0, path.0], "at": [450, 50]})).unwrap();
+    assert_eq!(out["ids"], json!([inside.0]), "{out}");
+    assert_eq!(out["skipped"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["skipped"][0]["id"], json!(outside.0), "{out}");
+    assert!(out["warning"].as_str().unwrap_or_default().contains("point is outside the object"), "{out}");
+    assert_eq!(s.doc().unwrap().doc.node(path), Some(&existing_mesh));
+    // `at` given as null is refused.
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    let e = s.execute("object.mesh.create", &json!({"ids": [outside.0], "at": null})).unwrap_err().to_string();
+    assert!(e.contains("`at` must be [x, y]"), "{e}");
+    assert_eq!(*s.doc().unwrap().doc, *before);
+    assert_eq!(undo_len(&s), undo);
+}
+
 /// A blend takes the warp's affine approximation whole, so an image inside it does not stop a
 /// distort whose corners an image could not follow.
 #[test]
@@ -1220,6 +1924,7 @@ fn a_transform_effect_moves_a_distorted_images_corners() {
         });
     }
     let want = [(240.0, 0.0), (260.0, 0.0), (300.0, 100.0), (200.0, 100.0)];
+    // test-lint: allow all-unguarded `image_corners` gives a `[Point; 4]`, never empty
     assert!(found.iter().any(|q| q.iter().zip(want).all(|(p, (x, y))| p.distance(Point::new(x, y)) < 1e-6)), "{found:?}");
 }
 
@@ -2347,6 +3052,177 @@ fn distort_rejects_malformed_coordinates_and_ids_without_editing_art() {
     }
     s.execute("object.distort", &json!({"corners": corners, "from": [0, 0, 100, 100], "ids": [a.0]})).unwrap();
     assert_eq!(undo_len(&s), history + 1);
+}
+
+#[test]
+fn transform_review_implicit_distort_replay_measures_oblique_symbol_art() {
+    for angle in [0, 15] {
+        let mut s = session();
+        s.execute("path.create", &json!({"d": "M0 0 L100 0 L0 100 Z"})).unwrap();
+        let symbol = s.execute("symbol.new", &json!({"name": "Triangle"})).unwrap();
+        let id = NodeId(symbol["id"].as_u64().unwrap());
+        s.edit("Turn symbol", |d, _| {
+            d.node_mut(id).unwrap().transform(craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4), false);
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let n = doc.node(id).unwrap();
+        let frame = vectorcraft_doc::OrientedBox { angle: f64::from(angle), rect: Rect::ZERO }.to_doc().inverse();
+        let expected = n.bounds_in(&doc.symbol_boxes(), frame, false).unwrap();
+        assert!(expected.height() < n.bounds_in(&doc.symbol_boxes().quick(), frame, false).unwrap().height());
+        assert_implicit_distort_box(&mut s, id, angle, expected);
+    }
+}
+
+#[test]
+fn transform_review_implicit_distort_replay_measures_overlap_masks() {
+    use std::sync::Arc;
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 50.0, 20.0);
+    s.edit("Overlap mask", |d, _| {
+        let mut path = |x0, x1| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x0, 0.0, x1, 20.0)), Appearance::default_art()));
+        let (left, right, content) = (path(0.0, 30.0), path(20.0, 50.0), path(0.0, 50.0));
+        let mut mask = Node::group(d.alloc_id(), vec![left, right]);
+        mask.extras_mut().clip_intersect = true;
+        d.node_mut(id).unwrap().kind = NodeKind::Group { children: vec![Arc::new(mask), content], clip: true };
+        Ok(())
+    })
+    .unwrap();
+    let expected = Rect::new(0.0, -30.0, 20.0, -20.0);
+    assert_implicit_distort_box(&mut s, id, -90, expected);
+}
+
+fn assert_implicit_distort_box(s: &mut Session, id: NodeId, angle: i32, expected: Rect) {
+    let corners = [[100, 0], [250, 0], [250, 200], [100, 200]];
+    s.execute(
+        "object.distort",
+        &json!({
+            "ids": [id.0], "angle": angle, "corners": corners, "from": [expected.x0, expected.y0, expected.x1, expected.y1]
+        }),
+    )
+    .unwrap();
+    let explicit = s.doc().unwrap().doc.node(id).unwrap().clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.replay("object.distort", &json!({"ids": [id.0], "angle": angle, "corners": corners})).unwrap();
+    let actual = s.doc().unwrap().doc.node(id).unwrap();
+    let symbols = s.doc().unwrap().doc.symbol_boxes();
+    let (actual, expected) = (actual.geometric_bounds_with(&symbols).unwrap(), explicit.geometric_bounds_with(&symbols).unwrap());
+    for (a, b) in [actual.x0, actual.y0, actual.x1, actual.y1].into_iter().zip([expected.x0, expected.y0, expected.x1, expected.y1]) {
+        assert!((a - b).abs() < 1e-6, "{actual:?} against {expected:?}");
+    }
+}
+
+#[test]
+fn transform_review_distort_actions_infer_from_the_playback_selection() {
+    let corners = [[100, 100], [200, 100], [200, 200], [100, 200]];
+    for batch in [false, true] {
+        for explicit in [false, true] {
+            let mut s = session();
+            rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+            let start = s.journal.len();
+            let from = if explicit { json!([0, 0, 10, 10]) } else { json!(null) };
+            let params = json!({"corners": corners, "from": from});
+            if batch {
+                s.execute("command.batch", &json!({"commands": [{"command": "object.distort", "params": params}]})).unwrap();
+            } else {
+                s.execute("object.distort", &params).unwrap();
+            }
+            let steps = s.journal_for_action(start);
+            let [(command, params)] = steps.as_slice() else { panic!("expected one action step") };
+            let target = rect(&mut s, 40.0, 50.0, 20.0, 30.0);
+            s.replay(command, params).unwrap();
+            let expected = if explicit { Rect::new(500.0, 600.0, 700.0, 900.0) } else { Rect::new(100.0, 100.0, 200.0, 200.0) };
+            let actual = bounds(&s, target);
+            for (a, b) in [actual.x0, actual.y0, actual.x1, actual.y1].into_iter().zip([expected.x0, expected.y0, expected.x1, expected.y1]) {
+                assert!((a - b).abs() < 1e-6, "batch={batch}, explicit={explicit}: {actual:?} against {expected:?}");
+            }
+        }
+    }
+}
+
+fn oblique_mirror_for_distort() -> (Session, NodeId) {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeKind, RepeatKind, RepeatSpec};
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.edit("Mirror triangle", |d, _| {
+        let mut triangle = craft_geom::kurbo::BezPath::new();
+        triangle.move_to((0.0, 0.0));
+        triangle.line_to((100.0, 0.0));
+        triangle.line_to((0.0, 100.0));
+        triangle.close_path();
+        let key = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&triangle), Appearance::default_art());
+        d.node_mut(id).unwrap().kind =
+            NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Mirror { angle: 22.5, center: Point::ZERO }, source: vec![Arc::new(key)] });
+        Ok(())
+    })
+    .unwrap();
+    (s, id)
+}
+
+fn mirrored_source_width(s: &Session, id: NodeId) -> f64 {
+    let vectorcraft_doc::NodeKind::Repeat(repeat) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected a Mirror Repeat") };
+    repeat.repeated()[0].geometric_bounds().unwrap().width()
+}
+
+#[test]
+fn transform_review_distort_replays_implicit_and_recorded_source_boxes() {
+    let corners = [[0, 0], [200, 0], [200, 200], [0, 200]];
+    let p = json!({"corners": corners, "from": null});
+    let (mut current, id) = oblique_mirror_for_distort();
+    current.execute("object.distort", &p).unwrap();
+    assert!((mirrored_source_width(&current, id) - 200.0).abs() < 1e-6);
+    let recorded = &current.journal.last().unwrap().1;
+    assert!(recorded["resolvedFrom"].is_array());
+    assert!(recorded["from"].is_null());
+
+    let (mut replay, id) = oblique_mirror_for_distort();
+    replay.replay("object.distort", recorded).unwrap();
+    assert!((mirrored_source_width(&replay, id) - mirrored_source_width(&current, id)).abs() < 1e-6);
+
+    // Journals from before resolvedFrom could already be recorded using exact frame inference.
+    for params in [json!({"corners": corners}), p] {
+        let (mut replay, id) = oblique_mirror_for_distort();
+        replay.replay("object.distort", &params).unwrap();
+        assert!((mirrored_source_width(&replay, id) - mirrored_source_width(&current, id)).abs() < 1e-6);
+    }
+
+    let (mut bad, id) = oblique_mirror_for_distort();
+    let conflicting = json!({"corners": corners, "from": [0, 0, 0, 0], "resolvedFrom": recorded["resolvedFrom"]});
+    assert!(bad.replay("object.distort", &conflicting).is_err());
+    assert_eq!(mirrored_source_width(&bad, id), 100.0);
+}
+
+#[test]
+fn transform_review_distort_action_uses_current_mirror_bounds() {
+    let corners = [[0, 0], [200, 0], [200, 200], [0, 200]];
+    let params = json!({"corners": corners});
+    let (mut direct, id) = oblique_mirror_for_distort();
+    direct.execute("object.distort", &params).unwrap();
+    let expected = mirrored_source_width(&direct, id);
+    for batch in [false, true] {
+        let mut author = session();
+        rect(&mut author, 0.0, 0.0, 25.0, 25.0);
+        let start = author.journal.len();
+        if batch {
+            author.execute("command.batch", &json!({"commands": [{"command": "object.distort", "params": params}]})).unwrap();
+        } else {
+            author.execute("object.distort", &params).unwrap();
+        }
+        let steps = author.journal_for_action(start);
+        let [(command, params)] = steps.as_slice() else { panic!("expected one action step") };
+        let (mut playback, id) = oblique_mirror_for_distort();
+        playback.replay(command, params).unwrap();
+        let actual = mirrored_source_width(&playback, id);
+        assert!((actual - expected).abs() < 1e-6, "batch={batch}: {actual} against {expected}");
+        let recorded = &playback.journal.last().unwrap().1;
+        let recorded = if batch { &recorded["commands"][0]["params"] } else { recorded };
+        assert_eq!(recorded["resolvedFrom"], direct.journal.last().unwrap().1["resolvedFrom"]);
+    }
 }
 
 /// `object.distort` with `angle` reads `from` as a box in the frame turned by it, as the Free

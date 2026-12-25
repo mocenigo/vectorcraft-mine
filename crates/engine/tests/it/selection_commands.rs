@@ -48,6 +48,28 @@ fn selection_commands_require_an_id_array() {
 }
 
 #[test]
+fn a_child_selected_before_its_group_lists_the_group_rows_that_edits_reach() {
+    let (mut s, other, child) = session();
+    s.execute("select.set", &json!({"ids": [child.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [other.0, child.0], "effect": "distort.twist", "item": 0})).unwrap();
+    s.execute("select.set", &json!({"ids": [child.0, group, other.0]})).unwrap();
+    assert_eq!(s.first_appearance_subject().map(|n| n.id), Some(NodeId(group)));
+    let listed: Vec<_> = s.appearance_selection().map(|n| n.id).collect();
+    assert_eq!(listed, [NodeId(group), other]);
+    // The group has no rows of its own, so the child's row 0 cannot become the active row.
+    let before = s.doc().unwrap().doc.clone();
+    let revision = s.doc().unwrap().revision;
+    let journal = s.journal.clone();
+    let err = s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap_err();
+    assert!(err.to_string().contains("no appearance item 0"), "{err}");
+    assert_eq!(s.appearance_item(), None);
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().revision, revision);
+    assert_eq!(s.journal, journal);
+}
+
+#[test]
 fn selection_commands_report_the_resulting_selection() {
     let (mut s, a, b) = session();
     assert_eq!(s.execute("select.set", &json!({"ids": [b.0, a.0, b.0]})).unwrap(), json!({"count": 2, "ids": [b.0, a.0]}));
@@ -206,6 +228,32 @@ fn anchors_taken_out_of_a_selected_group_stay_in_place() {
         s.execute("select.anchorsMany", &json!({"items": items, "mode": mode, "openGroups": false})).unwrap();
         assert!(s.active().unwrap().selection.contains(group), "{mode}");
     }
+}
+
+/// An item of `select.anchorsMany` with mode replace takes `segments`, which it selects with their endpoints on a
+/// selected path. A segment the path does not have, a value that is not a list of pairs, and another mode are errors that
+/// change nothing.
+#[test]
+fn replacing_picked_anchors_takes_segments_too() {
+    let (mut s, a, b) = session();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let many = |s: &mut Session, segments: Value, mode: &str| {
+        let items = json!([{"id": a.0, "anchors": [[0, 0]], "segments": segments}, {"id": b.0, "anchors": [[0, 0]], "segments": [[0, 0]]}]);
+        s.execute("select.anchorsMany", &json!({"items": items, "mode": mode}))
+    };
+    many(&mut s, json!([[0, 1]]), "replace").unwrap();
+    let picked = s.active().unwrap().selection.clone();
+    assert_eq!(picked.objects, [a], "a path that is not selected stays so");
+    assert_eq!(picked.partial(a), Some(&[(0, 0), (0, 1), (0, 2)].into()));
+    assert_eq!(picked.segments, [(a, [(0, 1)].into())].into());
+    for (segments, mode) in [(json!([[0, 9]]), "replace"), (json!([0]), "replace"), (Value::Null, "replace"), (json!([[0, 1]]), "add")] {
+        let error = many(&mut s, segments.clone(), mode).unwrap_err();
+        assert!(matches!(error, EngineError::BadParams { .. }), "{segments} with {mode}: {error}");
+        assert_eq!(s.active().unwrap().selection, picked, "{segments} with {mode}");
+    }
+    many(&mut s, json!([]), "replace").unwrap();
+    let selection = &s.active().unwrap().selection;
+    assert_eq!((selection.partial(a), selection.segments.is_empty()), (Some(&[(0, 0)].into()), true), "the anchors alone");
 }
 
 #[test]

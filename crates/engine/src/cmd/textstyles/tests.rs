@@ -1,5 +1,266 @@
 use super::*;
 
+mod paragraph_characters;
+
+#[test]
+fn a_style_can_replace_or_clear_the_fonts_optional_selectors() {
+    let before = CharStyle {
+        font_family: "Old".into(),
+        font_version: Some("Old version".into()),
+        font_postscript: Some("Old-Regular".into()),
+        font_axes: [("wght".into(), 600.0)].into(),
+        ..CharStyle::default()
+    };
+    let attrs = json!({"font_family": "Old", "font_version": null, "font_postscript": null, "fontAxes": {}});
+    let apply = |attrs: &Value| {
+        let attrs = attrs.as_object().unwrap();
+        let styled = with_attrs(&before, attrs, "charStyle.apply").unwrap();
+        font_change(&before, styled, attrs)
+    };
+    let cleared = apply(&attrs);
+    assert_eq!(cleared.font_version, None);
+    assert_eq!(cleared.font_postscript, None);
+    assert!(cleared.font_axes.is_empty());
+    let replaced = apply(&json!({"font_family": "New", "font_postscript": "New-Custom"}));
+    assert_eq!(replaced.font_postscript.as_deref(), Some("New-Custom"));
+}
+
+#[test]
+fn editing_a_character_style_preserves_its_explicit_font_selector() {
+    let (mut s, id) = session_with_text("Styled");
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_postscript": "Test-Custom"}})).unwrap();
+    s.execute(
+        "charStyle.edit",
+        &json!({
+            "name": "Body", "to": "Body", "attrs": {"font_family": "Test", "font_postscript": "Test-Custom", "size": 24}
+        }),
+    )
+    .unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let def = doc.char_styles.iter().find(|style| style.name == "Body").unwrap();
+    assert_eq!(def.attrs["font_postscript"], json!("Test-Custom"));
+    let Some(NodeKind::Text(t)) = doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
+    assert_eq!(t.runs[0].style.font_postscript.as_deref(), Some("Test-Custom"));
+    assert!(!char_attrs(&t.runs[0].style).contains_key("font_postscript"));
+}
+
+/// The font's PostScript name of the first run of `id`.
+fn postscript(s: &Session, id: u64) -> Option<String> {
+    runs(s, id)[0].style.font_postscript.clone()
+}
+
+#[test]
+fn a_changed_or_removed_font_selector_updates_linked_text() {
+    let (mut s, linked) = session_with_text("Linked");
+    // Text in the style with a font of its own, the last in Normal's.
+    let fonts = [("Other", "Regular"), ("Test", "Bold"), ("Base", "Regular")];
+    let local = fonts.map(|_| s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Local"})).unwrap()["id"].as_u64().unwrap());
+    // A Normal style in another font: its PostScript name does not go to text in the style's font.
+    s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": {"font_family": "Base", "font_postscript": "Base-Custom"}})).unwrap();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_postscript": null}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "ids": [linked, local[0], local[1], local[2]]})).unwrap();
+    for (id, (family, style)) in local.into_iter().zip(fonts) {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+        (t.runs[0].style.font_family, t.runs[0].style.font_style) = (family.into(), style.into());
+    }
+    let without = json!({"font_family": "Test"});
+    let with = |name: Value| json!({"font_family": "Test", "font_postscript": name});
+    for (attrs, expected) in [
+        (with(json!("Test-Custom")), Some("Test-Custom")),
+        (with(Value::Null), None),
+        (without.clone(), None),
+        (with(json!("Test-Custom")), Some("Test-Custom")),
+        (without, None),
+    ] {
+        s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": attrs})).unwrap();
+        assert_eq!(postscript(&s, linked).as_deref(), expected, "linked text under {attrs}");
+        assert_eq!(runs(&s, linked)[0].style.font_family, "Test");
+        assert_eq!(local.map(|id| postscript(&s, id)), [None, None, None], "text in another font under {attrs}");
+    }
+}
+
+#[test]
+fn text_returned_to_normals_font_takes_its_selectors() {
+    let (mut s, id) = session_with_text("Linked");
+    let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
+    s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+    let attrs = json!({"font_family": "Test", "font_version": "2", "font_postscript": "Test-Custom", "fontAxes": {}, "size": 24});
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": attrs})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"size": 24}})).unwrap();
+    let style = runs(&s, id)[0].style.clone();
+    assert_eq!((style.font_family.as_str(), style.font_version.as_deref()), ("Base", Some("1")));
+    assert_eq!(style.font_postscript.as_deref(), Some("Base-Custom"));
+    assert_eq!(style.font_axes, [("wght".to_string(), 650.0)].into());
+}
+
+/// The same when the style named a font without its version, PostScript name or settings.
+#[test]
+fn text_returned_from_a_font_without_selectors_takes_normals() {
+    let (mut s, id) = session_with_text("Linked");
+    let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
+    s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+    for (old, new, version, name) in [
+        (json!({"font_family": "Test"}), json!({}), Some("1"), Some("Base-Custom")),
+        // What the new definition gives, null included, stays.
+        (json!({"font_family": "Test"}), json!({"font_version": "3", "font_postscript": null}), Some("3"), None),
+    ] {
+        s.execute("charStyle.new", &json!({"name": "Body", "attrs": old})).unwrap();
+        s.execute("charStyle.apply", &json!({"name": "Body", "id": id, "clearOverrides": true})).unwrap();
+        assert_eq!(runs(&s, id)[0].style.font_version, None, "text under {old}");
+        s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": new})).unwrap();
+        let style = runs(&s, id)[0].style.clone();
+        assert_eq!(style.font_family, "Base");
+        assert_eq!((style.font_version.as_deref(), style.font_postscript.as_deref()), (version, name), "text under {new}");
+        assert_eq!(style.font_axes, [("wght".to_string(), 650.0)].into(), "text under {new}");
+        s.execute("charStyle.delete", &json!({"name": "Body"})).unwrap();
+    }
+}
+
+/// Text with Normal's family set on it returns to Normal's font when its style gives up the style.
+#[test]
+fn text_in_normals_family_takes_its_selectors_with_its_font_style() {
+    let (mut s, id) = session_with_text("Linked");
+    let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
+    s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_style": "Bold"}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+    t.runs[0].style.font_family = "Base".into();
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {}})).unwrap();
+    let style = runs(&s, id)[0].style.clone();
+    assert_eq!((style.font_family.as_str(), style.font_style.as_str()), ("Base", "Regular"));
+    assert_eq!((style.font_version.as_deref(), style.font_postscript.as_deref()), (Some("1"), Some("Base-Custom")));
+    assert_eq!(style.font_axes, [("wght".to_string(), 650.0)].into());
+}
+
+/// Text with one part of a font set on it takes the name the new definition gives when the rest of
+/// its font changes to the definition's.
+#[test]
+fn text_that_goes_to_the_styles_font_takes_the_name_the_style_gives() {
+    let normal = json!({"font_family": "Base", "font_postscript": "Base-Custom"});
+    for (new, font, expected) in [
+        // Normal's font, with Normal's own name, another one and none.
+        (json!({"font_postscript": "Base-Custom"}), ("Base", "Regular"), Some("Base-Custom")),
+        (json!({"font_postscript": "Second-Custom"}), ("Base", "Regular"), Some("Second-Custom")),
+        (json!({"font_postscript": null}), ("Base", "Regular"), None),
+        // The definition's own font.
+        (json!({"font_family": "Base", "font_style": "Light", "font_postscript": "Base-Light"}), ("Base", "Light"), Some("Base-Light")),
+        // Only the font style follows, to a font that is not the definition's.
+        (json!({"font_family": "New", "font_style": "Light", "font_postscript": "New-Light"}), ("Base", "Light"), None),
+    ] {
+        let (mut s, id) = session_with_text("Linked");
+        s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_style": "Bold"}})).unwrap();
+        s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+        t.runs[0].style.font_family = "Base".into();
+        s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": new})).unwrap();
+        let style = runs(&s, id)[0].style.clone();
+        assert_eq!((style.font_family.as_str(), style.font_style.as_str()), font, "text under {new}");
+        assert_eq!(style.font_postscript.as_deref(), expected, "name under {new}");
+    }
+}
+
+/// A version, PostScript name and settings set on the text belong to the font it had: they go when
+/// the style changes that font, and stay when it does not.
+#[test]
+fn text_with_its_own_selectors_takes_the_new_fonts() {
+    let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
+    let old = json!({"font_family": "Test", "font_version": "2", "font_postscript": "Test-Custom", "fontAxes": {"wght": 600.0}});
+    for (new, family, version, name, wght) in [
+        (
+            json!({"font_family": "New", "font_version": "3", "font_postscript": "New-Custom", "fontAxes": {"wght": 700.0}}),
+            "New",
+            Some("3"),
+            Some("New-Custom"),
+            Some(700.0),
+        ),
+        (json!({"font_family": "New"}), "New", None, None, None),
+        // Normal's font: with Normal's selectors, and with one the definition gives.
+        (json!({}), "Base", Some("1"), Some("Base-Custom"), Some(650.0)),
+        (json!({"font_version": "3"}), "Base", Some("3"), Some("Base-Custom"), Some(650.0)),
+        // The font stays.
+        (
+            json!({"font_family": "Test", "font_version": "3", "font_postscript": "Second-Custom", "fontAxes": {"wght": 700.0}}),
+            "Test",
+            Some("9"),
+            Some("Own-Custom"),
+            Some(900.0),
+        ),
+    ] {
+        let (mut s, id) = session_with_text("Linked");
+        s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Body", "attrs": old})).unwrap();
+        s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+        let own = &mut t.runs[0].style;
+        assert_eq!(own.font_family, "Test");
+        (own.font_version, own.font_postscript, own.font_axes) = (Some("9".into()), Some("Own-Custom".into()), [("wght".into(), 900.0)].into());
+        s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": new})).unwrap();
+        let style = runs(&s, id)[0].style.clone();
+        assert_eq!(style.font_family, family, "font under {new}");
+        assert_eq!((style.font_version.as_deref(), style.font_postscript.as_deref()), (version, name), "version and name under {new}");
+        assert_eq!(style.font_axes.get("wght").copied(), wght, "settings under {new}");
+    }
+}
+
+#[test]
+fn text_in_another_font_does_not_take_normals_selectors() {
+    let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
+    // With a font style in the old definition the text's font changes; without one it stays. The
+    // last two give Normal's own values.
+    for old in [
+        json!({"font_style": "Bold", "font_version": "2", "fontAxes": {"wght": 700.0}}),
+        json!({"font_version": "2", "fontAxes": {"wght": 700.0}}),
+        json!({"font_style": "Bold", "font_version": "1", "fontAxes": {"wght": 650.0}}),
+        json!({"font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}}),
+    ] {
+        let (mut s, id) = session_with_text("Own");
+        s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+        t.runs[0].style = CharStyle { font_family: "Other".into(), ..CharStyle::default() };
+        s.execute("charStyle.new", &json!({"name": "Body", "attrs": old})).unwrap();
+        s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {}})).unwrap();
+        let style = runs(&s, id)[0].style.clone();
+        assert_eq!((style.font_family.as_str(), style.font_style.as_str()), ("Other", "Regular"));
+        assert_eq!((style.font_version, style.font_postscript, style.font_axes), (None, None, Default::default()), "text once under {old}");
+    }
+}
+
+/// A style that names no family applies to text in any font.
+#[test]
+fn text_in_its_own_font_keeps_its_selector_when_the_styles_changes() {
+    let (mut s, id) = session_with_text("Own");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+    t.runs[0].style.font_family = "Other".into();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_postscript": "First-Custom"}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"font_postscript": "Second-Custom"}})).unwrap();
+    assert_eq!(postscript(&s, id).as_deref(), Some("First-Custom"));
+}
+
+#[test]
+fn redefining_a_style_with_a_font_selector_keeps_it() {
+    let (mut s, source) = session_with_text("Source");
+    let linked = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Linked"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_postscript": "Test-Custom"}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "ids": [source, linked]})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [source], "kerning": 40})).unwrap();
+    s.execute("charStyle.redefine", &json!({"name": "Body", "id": source})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.char_styles[0].attrs.get("font_postscript"), Some(&json!("Test-Custom")));
+    assert_eq!(runs(&s, linked)[0].style.kerning, Some(40.0));
+    assert_eq!(postscript(&s, linked).as_deref(), Some("Test-Custom"));
+}
+
 #[test]
 fn captured_character_style_excludes_a_one_character_glyph_choice() {
     let style = CharStyle {
@@ -447,6 +708,7 @@ fn character_style_dimensions_are_checked_before_a_definition_changes() {
         json!({"kerning": 10000.1}),
         json!({"rotation": 360.1}),
         json!({"stroke_miter_limit": 0.9}),
+        json!({"stroke_miter_limit": null}),
         json!({"small_caps": 200.1}),
     ] {
         let key = attrs.as_object().unwrap().keys().next().unwrap();
@@ -711,7 +973,7 @@ fn new_styles_trim_their_names_as_a_rename_does() {
     }
     // A style whose name has spaces around it, as a saved file can hold, is copied under the
     // trimmed name, numbered past the copies there are.
-    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef { name: " Old ".into(), attrs: Map::new() });
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef::new(" Old ", Map::new()));
     s.execute("charStyle.new", &json!({"name": "Old copy"})).unwrap();
     assert_eq!(s.execute("charStyle.duplicate", &json!({"name": " Old "})).unwrap()["name"], "Old copy 2");
 }
@@ -816,12 +1078,95 @@ fn styles_file(char: &[(&str, Value)], para: &[(&str, Value)]) -> String {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let mut d = (*s.doc().unwrap().doc).clone();
-    let defs = |v: &[(&str, Value)]| {
-        v.iter().map(|(n, a)| TextStyleDef { name: n.to_string(), attrs: a.as_object().cloned().unwrap_or_default() }).collect::<Vec<_>>()
-    };
+    let defs = |v: &[(&str, Value)]| v.iter().map(|(n, a)| TextStyleDef::new(*n, a.as_object().cloned().unwrap_or_default())).collect::<Vec<_>>();
     d.char_styles = defs(char).into();
     d.para_styles = defs(para).into();
     vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))
+}
+
+/// The attributes of the style `Body` of each kind, as a file that writes its numbers whole stores
+/// them.
+fn whole_number_styles() -> (Value, Value) {
+    (json!({"size": 20, "stroke_width": 2}), json!({"left_indent": 12, "tabs": [{"position": 36, "align": "left", "alignOn": "."}]}))
+}
+
+/// An opened file with type in the character and paragraph styles `Body` ([`whole_number_styles`]).
+fn opened_with_whole_numbers() -> (Session, u64) {
+    let (char, para) = whole_number_styles();
+    let (mut s, id) = session_with_text("Title");
+    for (p, attrs) in [("charStyle", &char), ("paraStyle", &para)] {
+        s.execute(&format!("{p}.new"), &json!({"name": "Body", "attrs": attrs})).unwrap();
+        s.execute(&format!("{p}.apply"), &json!({"name": "Body", "id": id})).unwrap();
+    }
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.char_styles[0].attrs = char.as_object().unwrap().clone();
+    d.para_styles[0].attrs = para.as_object().unwrap().clone();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false));
+    s.execute("document.open", &json!({"name": "whole.vectorcraft", "dataBase64": data})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!((json!(d.char_styles[0].attrs), json!(d.para_styles[0].attrs)), (char, para), "the file's styles open as saved");
+    (s, id)
+}
+
+/// A style of an opened file that stores its numbers whole (`2`, not `2.0`) is the style its type
+/// has: the type follows a changed and a removed attribute, giving the style the values it has
+/// records no undo step, and loading the same style again adds none.
+#[test]
+fn a_files_whole_numbers_match_the_type_in_its_styles() {
+    let (mut s, id) = opened_with_whole_numbers();
+    let undo = s.doc().unwrap().history.undo.len();
+    let (char, para) = whole_number_styles();
+    for (p, attrs) in [("charStyle", &char), ("paraStyle", &para)] {
+        s.execute(&format!("{p}.setAttrs"), &json!({"name": "Body", "attrs": attrs})).unwrap();
+        s.execute(&format!("{p}.edit"), &json!({"name": "Body", "to": "Body", "attrs": attrs})).unwrap();
+        let file = [("Body", attrs.clone())];
+        let r = s.execute(&format!("{p}.load"), &json!({"dataBase64": styles_file(&file, &file), "name": "Other.vectorcraft"}));
+        assert_eq!(r.unwrap(), json!({"added": [], "existing": ["Body"], "skipped": []}), "{p}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{p}: the style has these values");
+    }
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"size": 20, "stroke_width": 5}})).unwrap();
+    s.execute("paraStyle.setAttrs", &json!({"name": "Body", "attrs": {"left_indent": 30, "tabs": []}})).unwrap();
+    let style = &runs(&s, id)[0].style;
+    assert_eq!((style.size, style.stroke_width), (20.0, 5.0));
+    let para = &paras(&s, id)[0];
+    assert_eq!((para.left_indent, para.tabs.len()), (30.0, 0));
+
+    let (mut s, id) = opened_with_whole_numbers();
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"size": 20}})).unwrap();
+    s.execute("paraStyle.setAttrs", &json!({"name": "Body", "attrs": {}})).unwrap();
+    let style = &runs(&s, id)[0].style;
+    assert_eq!((style.size, style.stroke_width), (20.0, CharStyle::default().stroke_width));
+    let para = &paras(&s, id)[0];
+    assert_eq!((para.left_indent, para.tabs.len()), (0.0, 0));
+}
+
+/// A paragraph style whose file stores a count as `6.0` does not read; giving it the same count, or
+/// loading a good style of its name, does not take it for the good style.
+#[test]
+fn a_style_that_does_not_read_is_not_the_same_style() {
+    let good = json!({"hyphenation": {"words_longer_than": 6}});
+    let (mut s, id) = session_with_text("Title");
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": good})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).para_styles[0].attrs["hyphenation"]["words_longer_than"] = json!(6.0);
+    let apply = json!({"name": "Body", "id": id});
+    assert!(s.execute("paraStyle.apply", &apply).is_err(), "the count does not read");
+    let data = styles_file(&[], &[("Body", good.clone())]);
+    let r = s.execute("paraStyle.load", &json!({"dataBase64": data, "name": "Other.vectorcraft"})).unwrap();
+    assert_eq!(r["added"], json!(["Body 2"]));
+    s.execute("paraStyle.setAttrs", &json!({"name": "Body", "attrs": good})).unwrap();
+    s.execute("paraStyle.apply", &apply).unwrap();
+    assert_eq!(paras(&s, id)[0].hyphenation.words_longer_than, 6);
+}
+
+/// A style that sets a font and its Variable Font settings keeps them for its type when a file
+/// stores a setting as a whole number.
+#[test]
+fn a_font_change_keeps_whole_number_variable_font_settings() {
+    let before = CharStyle::default();
+    let st = CharStyle { font_family: "Two".into(), font_axes: [("wght".to_string(), 600.0)].into(), ..before.clone() };
+    let kept = |attrs: Value| font_change(&before, st.clone(), attrs.as_object().unwrap()).font_axes.get("wght").copied();
+    assert_eq!(kept(json!({"font_family": "Two", "fontAxes": {"wght": 600}})), Some(600.0));
+    assert_eq!(kept(json!({"font_family": "Two", "fontAxes": {"wght": 700}})), None);
 }
 
 /// Load Character Styles and Load Paragraph Styles copy the other document's styles of their kind
@@ -1071,7 +1416,7 @@ fn a_style_in_a_loop_is_not_matched_to_a_style_that_paints_with_another_pattern(
     let square = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap()["id"].clone();
     s.execute("object.pattern.make", &json!({"name": "Dots", "edit": false, "ids": [square]})).unwrap();
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    doc.char_styles.push(TextStyleDef { name: "Accent".into(), attrs: painted });
+    doc.char_styles.push(TextStyleDef::new("Accent", painted));
     let load = json!({"dataBase64": data, "name": "Other.vectorcraft"});
     let r = s.execute("charStyle.load", &load).unwrap();
     assert_eq!(r["added"], json!(["Accent 2"]), "{r}");
@@ -1088,7 +1433,7 @@ fn a_style_in_a_loop_is_not_matched_to_a_style_that_paints_with_another_pattern(
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let at = doc.char_styles.iter().position(|c| c.name == "Accent 2").unwrap();
     doc.char_styles[at].name = "Accent 3".into();
-    let copy = TextStyleDef { name: "Accent 2".into(), attrs: doc.char_styles[at].attrs.clone() };
+    let copy = TextStyleDef::new("Accent 2", doc.char_styles[at].attrs.clone());
     doc.char_styles.insert(at, copy);
     let tile = doc.patterns.iter_mut().find(|p| p.name == "Dots 2").unwrap();
     let NodeKind::Text(text) = &mut std::sync::Arc::make_mut(&mut tile.art[0]).kind else { panic!("pattern art should be type") };
@@ -1461,6 +1806,7 @@ fn char_style_redefined_to_the_defaults_updates_its_text() {
     s.execute("charStyle.redefine", &json!({"name": "Body", "id": source})).unwrap();
     assert_eq!((kerning(&s), aligns(&s)), ([None, None, Some(60.0)], [CharAlign::RomanBaseline; 3]));
     let mut reusable = settable::<CharStyle>();
+    reusable.remove("font_postscript");
     reusable.remove("glyphAlternate");
     reusable.remove("kerningBefore");
     assert_eq!(defined(&s, 0), reusable, "Redefine captures every reusable attribute");
@@ -1666,10 +2012,13 @@ fn char_style_start_only_capture_affinity_controls() {
 #[test]
 fn para_style_range_capture_samples_start_paragraph() {
     for redefine in [false, true] {
-        for (start, end, justify) in [(0, 7, "Left"), (4, 7, "Right"), (4, 0, "Right")] {
+        // 5 to 0: the caret is after the "T", whose size it takes.
+        for (start, end, justify, size) in [(0, 7, "Left", 10.0), (4, 7, "Right", 24.0), (4, 0, "Right", 24.0), (5, 0, "Right", 24.0)] {
             let (mut s, id) = session_with_text("One\nTwo");
             s.execute("text.setStyle", &json!({"id": id, "justify": "left"})).unwrap();
             s.execute("text.setStyle", &json!({"id": id, "start": 4, "end": 7, "justify": "right"})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 4, "size": 10.0})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 7, "size": 24.0})).unwrap();
             if redefine {
                 s.execute("paraStyle.new", &json!({"name": "Captured", "attrs": {"justify": "Center"}})).unwrap();
             }
@@ -1681,6 +2030,7 @@ fn para_style_range_capture_samples_start_paragraph() {
             let st = s.doc().unwrap();
             let def = st.doc.para_styles.iter().find(|d| d.name == "Captured").unwrap();
             assert_eq!(def.attrs["justify"], json!(justify), "paragraph capture still samples start, not the end or a normalized range");
+            assert_eq!(def.char_attrs["size"], json!(size), "{start} to {end}: the characters are those at start too");
             assert_eq!(st.doc.node(NodeId(id)), before.node(NodeId(id)));
             assert_eq!(st.selection, selection);
             assert_eq!(st.history.undo.len(), undo + 1);

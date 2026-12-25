@@ -484,6 +484,76 @@ fn template_layers_and_guides_are_left_out_of_the_background() {
     assert_eq!(r["against"], "#ffffff", "the artboard, without the template's red or the guide: {r}");
 }
 
+/// A square of `side` points at (`at`, `at`) filled with `color`, in layer `layer`.
+fn add_square(s: &mut Session, layer: NodeId, at: f64, side: f64, color: Color) -> NodeId {
+    let d = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(at, at, at + side, at + side));
+    let paint = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+    let square = vectorcraft_doc::Node::path(d.alloc_id(), rect, paint);
+    d.insert(Some(layer), usize::MAX, square).unwrap()
+}
+
+/// A sublayer of `layer` that holds a blue [`add_square`]: a template layer, or an ordinary one.
+fn add_sublayer(s: &mut Session, layer: NodeId, template: bool, at: f64, side: f64) {
+    let d = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let mut notes = vectorcraft_doc::Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { template: is_template, .. } = &mut notes.kind {
+        *is_template = template;
+    }
+    let notes = d.insert(Some(layer), usize::MAX, notes).unwrap();
+    add_square(s, notes, at, side, Color::rgb(0.0, 0.0, 1.0));
+}
+
+/// A layer's own fill does not paint the shapes of its template sublayer, below or above the
+/// selection. It paints those of an ordinary sublayer.
+#[test]
+fn a_layers_fill_leaves_its_template_sublayers_out_of_the_background() {
+    for (above, template) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut s = session();
+        let first = s.doc().unwrap().doc.layers[0].id;
+        let top = NodeId(s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+        let (filled, art) = if above { (top, first) } else { (first, top) };
+        let square = add_square(&mut s, art, 60.0, 80.0, Color::BLACK);
+        add_sublayer(&mut s, filled, template, 20.0, 160.0);
+        let st = s.active_mut().unwrap();
+        Arc::make_mut(&mut st.doc).node_mut(filled).unwrap().appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        st.selection.objects = vec![square];
+        let r = s.execute("color.contrast", &json!({}));
+        match (above, template) {
+            (_, true) => assert_eq!(r.unwrap()["against"], "#ffffff", "the artboard, above={above}"),
+            (false, false) => assert_ne!(r.unwrap()["against"], "#ffffff", "an ordinary sublayer is background"),
+            (true, false) => {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("art above the selection"), "an ordinary sublayer covers the selection: {e}");
+            }
+        }
+    }
+}
+
+/// The background of a targeted layer's row is read at the center of the art the row paints, which
+/// a template sublayer is not part of. A layer that holds only a template sublayer is measured too.
+#[test]
+fn a_targeted_layer_row_is_measured_without_the_layers_template_sublayers() {
+    // The center of the black square is (10, 10). The sublayer moves the center of both to (90, 90),
+    // where nothing is drawn.
+    for (art, template, against) in [(true, true, "#000000"), (true, false, "#ffffff"), (false, true, "#ffffff")] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        if art {
+            add_square(&mut s, layer, 0.0, 20.0, Color::BLACK);
+        }
+        add_sublayer(&mut s, layer, template, 100.0, 80.0);
+        s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+        s.execute("appearance.addFill", &json!({"id": layer.0})).unwrap();
+        let row = s.active().unwrap().doc.node(layer).unwrap().appearance.items.len() - 1;
+        s.execute("appearance.setItem", &json!({"id": layer.0, "index": row, "color": "#ff0000"})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+        Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row);
+        let r = s.execute("color.contrast", &json!({"against": "below"})).unwrap();
+        assert_eq!(r["against"], against, "art={art}, template={template}: {r}");
+    }
+}
+
 #[test]
 fn objects_that_draw_one_color_differently_have_no_one_answer() {
     let mut s = session();
@@ -868,6 +938,87 @@ fn ancestor_paint_follows_contents(symbol: bool, layer: bool, stroke: bool) {
     Arc::make_mut(&mut s.active_mut().unwrap().doc).remove(later).unwrap();
     let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
     assert!(e.contains("art above the selection"), "ancestor paint alone covers the sample: {e}");
+}
+
+#[test]
+fn contrast_below_a_targeted_layer_row_follows_contents() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    s.execute("appearance.addFill", &json!({"id": layer.0})).unwrap();
+    let row = s.active().unwrap().doc.node(layer).unwrap().appearance.items.len() - 1;
+    s.execute("appearance.setItem", &json!({"id": layer.0, "index": row, "color": "#ffffff"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row);
+    let above_contents = s.execute("color.contrast", &json!({"against": "below"}));
+    let reading = above_contents.expect("the measured fill above Contents is not covering itself");
+    assert_eq!(reading["against"], "#000000", "Contents is the background of this row: {reading}");
+    assert!((ratio(&reading) - 21.0).abs() < 0.01, "white over black: {reading}");
+
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row + 1);
+    let covered = s.execute("color.contrast", &json!({"against": "below"})).unwrap_err().to_string();
+    assert!(covered.contains("art above the selection"), "Contents covers the measured row: {covered}");
+}
+
+#[test]
+fn contrast_below_a_targeted_clipping_layer_row_splits_clip_paint() {
+    let mut s = session();
+    let layer = s.active().unwrap().doc.layers[0].id.0;
+    let child = s.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer})).unwrap();
+    s.execute("paint.setFill", &json!({"id": child, "color": "#0000ff"})).unwrap();
+    s.execute("paint.setFill", &json!({"id": clip, "color": "#0000ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"id": clip, "color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"id": clip, "weight": 140})).unwrap();
+    s.execute("layer.target", &json!({"id": layer})).unwrap();
+    s.execute("appearance.addFill", &json!({"id": layer})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": layer, "index": 0, "color": "#ffffff"})).unwrap();
+    s.execute("appearance.moveItem", &json!({"id": layer, "from": "contents", "to": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+
+    let covered = s.execute("color.contrast", &json!({"against": "below"})).expect_err("the clipping stroke covers the targeted layer row");
+    assert!(covered.to_string().contains("art above the selection"), "a clipping stroke draws above the row: {covered}");
+
+    s.execute("paint.setStroke", &json!({"id": clip, "none": true})).unwrap();
+    s.execute("appearance.moveItem", &json!({"id": layer, "from": "contents", "to": 1})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let reading = s.execute("color.contrast", &json!({"against": "below"})).expect("the clipping fill is behind the targeted layer row");
+    assert_eq!(reading["against"], "#0000ff", "a clipping fill draws below even the rows beneath Contents: {reading}");
+
+    s.execute("paint.setFill", &json!({"id": child, "color": "#ff0000"})).unwrap();
+    s.execute("layer.target", &json!({"id": layer})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(s.active().unwrap().proxy_mixed(None).0, "the selected children have different fills");
+    assert!(!s.proxy_mixed().0, "the fill proxy shows the targeted layer row");
+    let mixed_children = s.execute("color.contrast", &json!({"against": "below"})).expect("the targeted layer row supplies its own fill");
+    assert_eq!(mixed_children, reading, "a mixed selection does not replace the targeted layer row's paint: {mixed_children}");
+}
+
+#[test]
+fn contrast_below_a_targeted_layer_row_with_no_selected_objects() {
+    let mut s = session();
+    let layer = s.active().unwrap().doc.layers[0].id.0;
+    let child = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"id": child, "color": "#000000"})).unwrap();
+    s.execute("layer.setProps", &json!({"id": child, "locked": true})).unwrap();
+    let no_target = s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap_err();
+    assert!(no_target.to_string().contains("nothing selected"));
+    s.execute("layer.target", &json!({"id": layer})).unwrap();
+    assert!(s.active().unwrap().selection.objects.is_empty());
+    s.execute("appearance.addFill", &json!({"id": layer})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": layer, "index": 0, "color": "#ffffff"})).unwrap();
+    s.execute("appearance.moveItem", &json!({"id": layer, "from": "contents", "to": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+
+    let reading = s.execute("color.contrast", &json!({"against": "below", "color": null})).unwrap();
+    assert_eq!(reading["against"], "#000000", "the locked art contributes to the background: {reading}");
+    assert!((ratio(&reading) - 21.0).abs() < 0.01, "the layer row supplies the white foreground: {reading}");
+    let explicit = s.execute("color.contrast", &json!({"against": "below", "color": "#ffffff"})).unwrap_err();
+    assert!(explicit.to_string().contains("nothing selected"), "explicit color uses selected artwork: {explicit}");
 }
 
 /// A selected framed image is absent from coverage and background reads, while a visible image
@@ -1618,6 +1769,32 @@ fn a_colorized_image_is_measured_as_strongly_as_its_pixels_are_dark() {
     assert!(error.contains("colorized image") && error.contains("give `color`"), "{error}");
     let given = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
     assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
+}
+
+/// The strength of a colorized image does not count what the layer around it paints itself, and a
+/// template sublayer does not move the image under the layer's Transform effect.
+#[test]
+fn a_colorized_image_is_measured_without_the_paint_and_template_sublayers_of_its_layer() {
+    let want = vectorcraft_color::wcag::contrast_ratio([191.0 / 255.0; 3], [1.0; 3]);
+    for effect in [false, true] {
+        for template in [true, false] {
+            let mut s = session();
+            let image = colorized_gray(&mut s, 191, "#000000");
+            let layer = s.doc().unwrap().doc.ancestry(image).unwrap()[0];
+            add_sublayer(&mut s, layer, template, 0.0, 20.0);
+            let look = &mut Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance;
+            if effect {
+                // Scales about the center of all the art it reads.
+                let params = json!({"scaleH": 200, "scaleV": 200});
+                look.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            } else {
+                look.set_fill(Paint::solid(Color::BLACK));
+            }
+            let r = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+            let alike = (ratio(&r) - want).abs() < 0.02;
+            assert_eq!(alike, template || !effect, "effect={effect}, template={template}: {r} against {want}");
+        }
+    }
 }
 
 /// A selected black square at (50, 50)–(150, 150) over the artboard's white.

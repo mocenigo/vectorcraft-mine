@@ -44,6 +44,10 @@ fn points_snap_to_smart_guides() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let mut t = CurvatureTool::default();
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 202.0, 99.0));
+    assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "leaving the canvas clears the hover target label");
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 202.0, 99.0));
     assert!(matches!(&a[0], Action::Exec(_, v) if v["points"][0]["x"] == 200.0 && v["points"][0]["y"] == 100.0), "{a:?}");
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
@@ -283,6 +287,7 @@ fn moving_a_corner_without_handles_keeps_its_sides_straight() {
     let (d, id) = doc_with_rect();
     let mut sp = d.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
     assert!(curvature_move(&mut sp, 0, pt(80.0, 70.0)));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (4, 4));
     assert!((0..sp.segment_count()).all(|i| sp.segment_is_line(i)));
     assert_eq!(sp.anchors[0], Anchor::corner(pt(80.0, 70.0)));
 }
@@ -463,6 +468,7 @@ fn a_point_inserted_on_a_line_takes_the_chord_rule_and_drags_smooth() {
     assert!(curvature_move(&mut sp, i, q));
     let m = sp.anchors[i];
     assert_eq!(Some((m.h_in, m.h_out)), smooth_handles(prev, q, next));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (5, 5));
     assert!((2..sp.segment_count()).all(|s| sp.segment_is_line(s)));
 }
 
@@ -634,6 +640,25 @@ fn press(t: &mut CurvatureTool, cx: &ToolContext, x: f64, y: f64, alt: bool) -> 
     a
 }
 
+/// With Snap to Pixel on, Smart Guides label the point that a press takes, of the path being drawn or
+/// of a selected one, not what the whole pixel beside it lines up with.
+#[test]
+fn a_hover_on_a_point_labels_it_with_snap_to_pixel() {
+    let points = [pt(100.0, 100.0), pt(200.0, 150.0)];
+    let (d, id) = doc_with(SubPath::polyline(&points, false));
+    let (s, p) = (selected(id, None), paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let drawing = CurvatureTool { id: Some(id), pts: points.map(|p| (p, false)).to_vec(), ..CurvatureTool::default() };
+    for (mut t, active) in [(drawing, true), (CurvatureTool::default(), false)] {
+        assert_eq!(t.active(&c).is_some(), active);
+        for at in points {
+            t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x + 3.2, at.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "active {active}, {at:?}: {guides:?}");
+        }
+    }
+}
+
 /// The op and params of a `path.curvatureEdit` action.
 fn edit_op(a: &Action) -> Option<(&str, &Value)> {
     match a {
@@ -650,6 +675,8 @@ fn a_press_on_a_point_selects_it_and_a_drag_moves_it() {
     let mut t = CurvatureTool::default();
     assert_eq!(t.cursor(&cx, pt(250.0, 81.0), Mods::default()), Cursor::Move);
     assert_eq!(t.cursor(&cx, pt(450.0, 61.0), Mods::default()), Cursor::PenContinue);
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 251.0, 81.0));
+    assert!(t.hover.is_some());
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 251.0, 81.0));
     assert_eq!(a, vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 2]], "mode": "set"}))]);
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 140.0));
@@ -658,7 +685,10 @@ fn a_press_on_a_point_selects_it_and_a_drag_moves_it() {
     assert_eq!(op, "move");
     assert_eq!(moved, &json!({"id": id.0, "subpath": 0, "op": "move", "anchor": 2, "x": 260.0, "y": 140.0, "reflow": true}));
     assert!(t.busy());
+    t.hover_ended(&cx);
+    assert!(t.busy(), "leaving the canvas keeps the active drag");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 140.0)), vec![Action::Commit]);
+    assert!(t.hover.is_none(), "the release clears any stale hover preview");
     // A press without a drag only selects.
     assert_eq!(press(&mut t, &cx, 100.0, 0.0, false).len(), 1);
 }
@@ -765,6 +795,10 @@ fn clicks_go_on_from_a_current_end_and_the_other_end_closes() {
     let from = pt(550.0, 120.0);
     let to = pt(650.0, 60.0);
     assert!(ovs.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &cx.segment_measure_label(from, to))));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "leaving the canvas hides the rubber band and measurement");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+    assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { .. })), "the current path's rubber band returns");
     let a = press(&mut t, &cx, 650.0, 60.0, true);
     assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["from"] == "smooth"), "{a:?}");
     curvature_extend(&mut sp, false, pt(650.0, 60.0), EndCurve::Smooth, false);

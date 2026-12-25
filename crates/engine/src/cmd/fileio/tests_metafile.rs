@@ -95,6 +95,26 @@ fn raster_effects_are_written_as_images() {
     assert!(kinds.contains(&114), "the shadow is an image with transparency");
 }
 
+#[test]
+fn cropped_pdf_and_emf_keep_overlapping_opaque_raster_padding() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    for (x, trim, expected) in [(110, false, true), (110, true, true), (700, true, false)] {
+        let mut s = session(100.0, 100.0, 1);
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 12, "height": 12})).unwrap()["id"].clone();
+        s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+        s.execute("document.rasterEffectsSettings", &json!({"resolution": 72, "background": "white", "clippingMask": false, "addAround": 20}))
+            .unwrap();
+        with_trim_inner_lobes(trim, || {
+            let pdf = b64(&s.execute("document.serialize", &json!({"format": "pdf", "artboard": 0, "preserveEditing": false})).unwrap());
+            let emf = b64(&s.execute("document.serialize", &json!({"format": "emf", "artboard": 0})).unwrap());
+            let pdf_has_image = String::from_utf8_lossy(&pdf).contains("/Subtype/Image");
+            let emf_has_image = emf_kinds(&emf).iter().any(|k| matches!(k, 81 | 114));
+            assert_eq!((pdf_has_image, emf_has_image), (expected, expected), "PDF and EMF, source x={x}, trim={trim}");
+        });
+    }
+}
+
 /// An export refused for an empty or non-finite artboard among the chosen ones, or for no
 /// artboard, gives the same error as before and turns no raster effect into an image; an export
 /// that goes ahead does so once, and writes what `document.export` writes.
@@ -219,6 +239,63 @@ fn formats_list_emf_and_wmf() {
     // Export for Screens writes the screen formats only.
     let mut s = two_boards();
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "emf"}]})).is_err());
+}
+
+/// A placeable WMF of 1 × 1 inch: a rectangle filled with a cross hatch.
+fn hatched_wmf() -> Vec<u8> {
+    let words = |w: &[u16]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // The placeable header's key, handle, box, units an inch and reserved words, and their sum.
+    let head = [0xCDD7, 0x9AC6, 0, 0, 0, 1000, 1000, 1000, 0, 0];
+    let mut v = words(&head);
+    v.extend(words(&[head.iter().fold(0, |a, w| a ^ w)]));
+    let records: [&[u16]; 6] = [
+        &[0x020B, 0, 0],               // SetWindowOrg
+        &[0x020C, 1000, 1000],         // SetWindowExt
+        &[0x02FC, 2, 0x00FF, 0, 4],    // CreateBrushIndirect: a red cross hatch
+        &[0x012D, 0],                  // SelectObject
+        &[0x041B, 900, 900, 100, 100], // Rectangle (bottom, right, top, left)
+        &[0x0000],                     // EOF
+    ];
+    let size = 9 + records.iter().map(|r| r.len() + 2).sum::<usize>();
+    v.extend(words(&[1, 9, 0x0300, size as u16, 0, 1, 7, 0, 0]));
+    for r in records {
+        v.extend(words(&[r.len() as u16 + 2, 0]));
+        v.extend(words(r));
+    }
+    v
+}
+
+/// From the corner of the object `n` holds that a pattern fills to the corner of its first tile.
+fn tile_offset(n: &vectorcraft_doc::Node) -> Option<craft_geom::Vec2> {
+    let mut found = None;
+    n.walk(&mut |n| {
+        if let vectorcraft_color::Paint::Pattern { xf, .. } = n.appearance.fill_paint() {
+            found = n.geometric_bounds().map(|b| xf.translation() - b.origin().to_vec2());
+        }
+    });
+    found
+}
+
+#[test]
+fn pasted_hatches_move_with_the_objects_they_fill() {
+    let data = vectorcraft_format::base64_encode(&hatched_wmf());
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "pic.wmf", "dataBase64": data})).unwrap();
+    let opened = s.doc().unwrap().doc.layers[0].children().unwrap().iter().find_map(|n| tile_offset(n)).unwrap();
+    let mut s = session(300.0, 300.0, 1);
+    s.execute("clipboard.importEmf", &json!({"dataBase64": data, "center": [150, 150]})).unwrap();
+    let check = |s: &Session, at: f64| {
+        let doc = &s.doc().unwrap().doc;
+        // The topmost object with a pattern: the last one pasted.
+        let (n, pasted) = doc.layers[0].children().unwrap().iter().rev().find_map(|n| Some((n, tile_offset(n)?))).unwrap();
+        let b = n.geometric_bounds().unwrap();
+        assert!((b.center().x - at).abs() < 0.05, "{b:?}");
+        assert!((pasted - opened).hypot() < 1e-6, "{pasted:?}, opened with {opened:?}");
+    };
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    check(&s, 150.0);
+    s.execute("edit.paste", &json!({"center": [201, 103]})).unwrap();
+    check(&s, 201.0);
 }
 
 #[test]

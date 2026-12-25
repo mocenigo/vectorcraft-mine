@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 use crate::canvas::{BodyKind, show_document};
+use crate::caught::dock_part;
 
 mod views;
 pub(crate) use views::{
@@ -139,6 +140,9 @@ pub struct Windows {
     /// The last density the host read for the main window's display; the main window's views
     /// count from it while its display has not answered.
     pub(crate) main_read: Option<crate::ScreenPpi>,
+    /// The viewport that last received OS hovered/dropped files, cleared when a canvas or window
+    /// target takes the drop.
+    pub(crate) os_drop_viewport: Option<egui::ViewportId>,
 }
 
 impl Windows {
@@ -374,6 +378,43 @@ pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The id under which the window `key` ([`views::key`]) stops when its document panics ([`dock_part`]).
+fn part_id((uid, view): (u64, u32)) -> String {
+    format!("document {uid} {view}")
+}
+
+/// The id under which the canvas panel's body, all that is under the document tabs, stops when what panics in it is no
+/// one document's.
+pub(crate) const BODY_PART: &str = "documents";
+
+/// [`part_id`] of window `w`; [`BODY_PART`] when its document has gone.
+pub(crate) fn window_part(app: &VectorcraftApp, w: Win) -> String {
+    key(app, w).map_or_else(|| BODY_PART.to_owned(), part_id)
+}
+
+/// Whether nothing draws the current document's canvas because it stopped, or what holds it did. The canvas panel does
+/// not hold a document that shows in a floating window.
+pub(crate) fn current_stopped(app: &VectorcraftApp) -> bool {
+    let stopped = |id: &str| app.caught.stopped(id);
+    let own_window = !presenting(app) && current(app).is_some_and(|w| floats(app, w));
+    app.window_stopped()
+        || (!own_window && (stopped(crate::panel_docking::CANVAS) || stopped(BODY_PART)))
+        || current(app).is_some_and(|w| stopped(&window_part(app, w)))
+}
+
+/// [`window_part`] of the window that the canvas panel's body shows under the tabs. The Home screen and the empty window
+/// have an id of their own, so neither stops a document or hides behind one that stopped.
+pub(crate) fn docked_part(app: &VectorcraftApp) -> String {
+    let shown = if crate::menus::home_showing(app) {
+        None
+    } else if current_floats(app) {
+        tab_window(app)
+    } else {
+        current(app)
+    };
+    shown.map_or_else(|| "home".to_owned(), |w| window_part(app, w))
+}
+
 /// Draw the floating document windows, after the main window's canvas, then the drop catcher of the main window's
 /// pane, which waited for the current window's body. Call once per frame from the main window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -441,13 +482,14 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     };
     let mut close = None;
     let mut activate = None;
+    let mut tab_command: Option<crate::chrome::TabCommand> = None;
     for w in app.ui.floating.clone() {
         let Some(win) = find(app, (w.uid, w.view)) else { continue };
         let title = crate::chrome::document_window_title(app, win).unwrap_or_default();
         let is_current = views::current(app) == Some(win);
         let live = is_current && !crate::menus::home_showing(app);
         let mut pressed = false;
-        let mut tab_close = false;
+        let mut tab_close = None;
         let mut found = (None, None, false);
         let window = DocumentWindow::new(title).id_salt((w.uid, w.number, w.generation)).first_placed(w.place.translate(origin));
         let window = if raise == Some((w.uid, w.view)) { window.raise() } else { window };
@@ -455,6 +497,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             // In an OS window of its own, a Copy or Cut that the window's labels copy nothing for runs on the art.
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
                 crate::shortcuts::leave_to_labels(app, ui.ctx());
+                crate::panels::layers::end_on_press(app, ui.ctx());
             }
             // A press anywhere on the window, its title bar and tab included, makes its document current.
             pressed = pressed_on_layer(ui);
@@ -462,23 +505,44 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             // window and its captions act on it. The fallback layer has a title row of its own.
             let app_frame = !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native);
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT && app_frame {
-                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| tab_close |= crate::chrome::window_tab(app, ui, win, true);
+                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
+                    let (close, command) = crate::chrome::window_tab(app, ui, win, true);
+                    tab_close = close.or(tab_close);
+                    if let Some(command) = command {
+                        tab_command = Some(command);
+                    }
+                };
                 let bar = TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, tab, |_, _| {});
-                tab_close |= bar.close_requested;
+                if bar.close_requested {
+                    tab_close.get_or_insert(crate::chrome::TabClose::Window);
+                }
             } else {
-                tab_close = crate::chrome::window_tab(app, ui, win, false);
+                let (close, command) = crate::chrome::window_tab(app, ui, win, false);
+                tab_close = close;
+                if let Some(command) = command {
+                    tab_command = Some(command);
+                }
             }
             let areas = [(win, ui.available_rect_before_wrap())];
             let unfitted = crate::canvas::panes::refit_resized(app, &areas);
             // The display that shows the window, the size of its body and whether its view fits it in this frame.
             let ppi = if os_windows { crate::services::screen_ppi_at(&app.services.screens, ui.ctx()) } else { None };
             found = (ppi, Some(areas[0].1.size()), unfitted.first().copied().unwrap_or(false));
-            if live {
+            let part = part_id((w.uid, w.view));
+            if live || app.caught.stopped(&part) {
                 // The canvas fills the area below the tab, as a pane's does.
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(areas[0].1));
-                show_document(app, &mut body, win, BodyKind::Live);
+                dock_part(app, &mut body, &part, |app, ui| _ = show_document(app, ui, win, BodyKind::Live));
             } else {
-                pressed |= crate::canvas::pane(app, ui, win, areas[0].1);
+                dock_part(app, ui, &part, |app, ui| pressed |= crate::canvas::pane(app, ui, win, areas[0].1));
+            }
+            if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+                crate::place::window_files(app, ui);
+                if live {
+                    // The child viewport owns the canvas input. Classify it after the canvas
+                    // handles it, so the root's menu refresh sees changes to the text selection.
+                    crate::menus::model::floating_input(app, ui.ctx());
+                }
             }
             crate::canvas::panes::note_fits(app, &areas, &unfitted);
         });
@@ -490,15 +554,26 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 x.place = placed.translate(-origin);
             }
         }
-        if out.close_requested.is_some() || tab_close {
-            close = Some(win);
+        if let Some(request) = tab_close.or_else(|| out.close_requested.is_some().then_some(crate::chrome::TabClose::Window)) {
+            if !matches!(close, Some((_, crate::chrome::TabClose::All))) {
+                close = Some((win, request));
+            }
         } else if (out.focus_gained || pressed) && !is_current && !app.any_dialog_open() {
             activate = Some(win);
         }
     }
-    if let Some(win) = close {
+    if let Some(command) = tab_command {
+        command.run(app);
+        if os_windows && app.any_dialog_open() {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+    } else if let Some((win, request)) = close {
         // The save prompt opens in the main window.
-        if let Err(e) = close_window(app, win) {
+        let result = match request {
+            crate::chrome::TabClose::Window => close_window(app, win),
+            crate::chrome::TabClose::All => app.run("file.closeAll", json!({})),
+        };
+        if let Err(e) = result {
             app.status(e);
         }
         if os_windows && app.any_dialog_open() {
@@ -552,7 +627,7 @@ fn take_window_ppi(
     let following = crate::canvas::panes::follows_fit(app, win, size);
     // A zoom set as a percentage (View › Zoom, Actual Size) is not a fit, and the first reading
     // keeps its percentage.
-    let fit = following && view(app, win).is_some_and(|v| v.fit_zoom == Some(v.zoom));
+    let fit = following && view(app, win).is_some_and(|v| v.fit_zoom.is_some_and(|zoom| v.has_zoom(zoom)));
     app.settle_window_ppi(win, !(fit && (first || fitted_now)));
     // A view that still fits its window keeps fitting it at the zoom the new density gave it.
     if following {
@@ -567,5 +642,7 @@ fn pressed_on_layer(ui: &egui::Ui) -> bool {
     at.is_some_and(|at| ui.ctx().layer_id_at(at) == Some(ui.layer_id()))
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod os_drag_tests;
 #[cfg(test)]
 mod tests;

@@ -293,27 +293,34 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         art
     };
     drop(editable);
+    let taken: Vec<NodeId> = art.iter().copied().chain(mask_id).collect();
     let (id, layer) = s.edit("Make Opacity Mask", |d, sel| {
-        let mask_art = match mask_id {
-            Some(m) => (*d.remove(m)?).clone(),
-            None => mask_group(vec![]),
-        };
-        // Several objects are grouped so they share one mask.
-        let target = if let [one] = art {
-            *one
-        } else if separate(d, art) {
-            let gid = d.alloc_id();
-            d.wrap(art, |children| Node::group(gid, children))?
-        } else {
-            let last = art[art.len() - 1];
-            let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;
-            let gid = d.alloc_id();
-            d.insert(par, idx + 1, Node::group(gid, vec![]))?;
-            for id in art {
-                d.move_node(*id, Some(gid), usize::MAX)?;
-            }
-            gid
-        };
+        // Several objects go into one group, where the topmost of them is.
+        super::intertwine::check_joining(d, art, C)?;
+        // The mask object leaves its place too, so it counts as a source a Template Repeater loses.
+        let (mask_art, target) = d.keep_template_sources(&taken, |d| -> Result<_> {
+            let mask_art = match mask_id {
+                Some(m) => (*d.remove(m)?).clone(),
+                None => mask_group(vec![]),
+            };
+            // Several objects are grouped so they share one mask.
+            let target = if let [one] = art {
+                *one
+            } else if separate(d, art) {
+                let gid = d.alloc_id();
+                d.wrap(art, |children| Node::group(gid, children))?
+            } else {
+                let last = art[art.len() - 1];
+                let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;
+                let gid = d.alloc_id();
+                d.insert(par, idx + 1, Node::group(gid, vec![]))?;
+                for id in art {
+                    d.move_node(*id, Some(gid), usize::MAX)?;
+                }
+                gid
+            };
+            Ok((mask_art, target))
+        })?;
         let n = d.node_mut(target).ok_or(EngineError::NoNode(target))?;
         if n.extras().mask.is_some() {
             return Err(EngineError::Other("the object already has an opacity mask".into()));
@@ -337,17 +344,19 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Release Opacity Mask", |d, sel| {
         // Leave mask editing first: its art goes back into the mask, which is released below.
         finish(d, sel);
-        let mut out = vec![];
+        let (mut out, mut brought) = (vec![], vec![]);
         let mut released = Beside::above(d, &ids);
         for id in &ids {
             let Some(m) = d.node_mut(*id).and_then(|n| n.extras_mut().mask.take()) else { continue };
             out.push(*id);
             // Fresh ids: copies of a masked object share the ids inside their mask art.
             let parts = d.reid_connector_parts(&mask_parts(&m.art));
+            brought.extend(parts.iter().map(|p| p.id));
             out.extend(parts.iter().map(|p| p.id));
             released.put(d, *id, parts)?;
         }
         released.finish(d)?;
+        super::intertwine::check_placed(d, &brought, "transparency.releaseOpacityMask")?;
         // Copied type whose layout caches `reid` dropped has them again.
         super::typecmd::refresh_bounds_of(d, &out);
         sel.set(out);

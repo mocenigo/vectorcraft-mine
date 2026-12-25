@@ -229,7 +229,7 @@ fn compatible_jpx_brand_alone_keeps_checker_pixels() {
 
 #[test]
 fn codestream_component_count_bounds_decode_planes() {
-    assert_eq!(super::jp2read::decode(RAW, 1000).unwrap().pixels().map(|p| p.0).collect::<Vec<_>>(), COLORS);
+    assert_eq!(super::jp2read::decode(RAW, 1000).unwrap().0.pixels().map(|p| p.0).collect::<Vec<_>>(), COLORS);
     let mut many = RAW.to_vec();
     let component = many[42..45].to_vec();
     many.splice(42..42, component.repeat(17));
@@ -341,19 +341,97 @@ fn cielab_images_are_refused() {
     assert!(load::raster_image(&file).err().unwrap().to_string().contains("unsupported color space"));
 }
 
-#[test]
-fn embedded_srgb_profile_keeps_checker_pixels() {
-    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap();
+/// The checker with `icc` as its color space.
+fn with_profile(icc: &[u8]) -> Vec<u8> {
     let mut colr_data = vec![2, 0, 0];
-    colr_data.extend_from_slice(&icc);
+    colr_data.extend_from_slice(icc);
     let header = super::jp2read::boxes(JP2).find_map(|(ty, data)| (ty == b"jp2h").then_some(data)).unwrap();
     let children = super::jp2read::boxes(header)
         .map(|(ty, data)| if ty == b"colr" { boxed(b"colr", &colr_data) } else { boxed(ty.try_into().unwrap(), data) })
         .collect::<Vec<_>>();
-    let file = super::jp2read::boxes(JP2)
+    super::jp2read::boxes(JP2)
         .map(|(ty, data)| if ty == b"jp2h" { boxed(b"jp2h", &children.concat()) } else { boxed(ty.try_into().unwrap(), data) })
         .collect::<Vec<_>>()
-        .concat();
+        .concat()
+}
+
+/// The image `bytes` is stored as, with the profile it carries.
+fn stored(bytes: &[u8]) -> craft_image_codecs::Image {
+    craft_image_codecs::decode(&load::raster_image(bytes).unwrap().blob.bytes).unwrap()
+}
+
+/// The colors `img` shows, in sRGB.
+fn shown(img: &craft_image_codecs::Image) -> Vec<[u8; 4]> {
+    vectorcraft_doc::source_icc::shown_rgba8(img).as_chunks::<4>().0.to_vec()
+}
+
+/// sRGB with its red and green primaries exchanged.
+fn exchanged_srgb() -> Vec<u8> {
+    let mut icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap().to_vec();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for entry in icc[132..132 + tags * 12].as_chunks_mut::<12>().0 {
+        match &entry[..4] {
+            b"rXYZ" => entry[0] = b'g',
+            b"gXYZ" => entry[0] = b'r',
+            _ => {}
+        }
+    }
+    icc
+}
+
+/// The file's numbers are stored unchanged with its profile, and show as the profile's colors.
+#[test]
+fn an_embedded_rgb_profile_is_stored_with_the_files_numbers() {
+    let icc = exchanged_srgb();
+    let img = stored(&with_profile(&icc));
+    assert_eq!(img.icc.as_deref(), Some(&icc[..]));
+    assert_eq!(img.to_rgba8(), COLORS.concat());
+    assert_eq!(shown(&img), COLORS.map(|[r, g, b, a]| [g, r, b, a]));
+    // Primaries outside sRGB keep their numbers, and white is white.
+    let wide = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap();
+    let img = stored(&with_profile(&wide));
+    assert_eq!(img.icc.as_deref(), Some(&wide[..]));
+    assert_eq!(img.to_rgba8(), COLORS.concat());
+    assert_eq!(shown(&img).last(), Some(&[255; 4]));
+    // Without a profile there is none to store.
+    let plain = stored(JP2);
+    assert_eq!((plain.icc.as_deref(), plain.to_rgba8()), (None, COLORS.concat()));
+}
+
+/// A texture has no profile, so it holds the colors its image shows.
+#[test]
+fn a_texture_holds_the_colors_the_image_shows() {
+    let tagged = load::texture_image(&with_profile(&exchanged_srgb())).unwrap();
+    assert_ne!(tagged, load::texture_image(JP2).unwrap());
+    // The checker with red and green exchanged by its channel definitions.
+    let cdef = boxed(b"cdef", &[0, 3, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 0, 3]);
+    assert_eq!(tagged, load::texture_image(&with_header_boxes(&[cdef])).unwrap());
+}
+
+/// A linked file whose pixels are stored with its profile is up to date when its document is
+/// opened again and checked.
+#[test]
+fn a_linked_file_with_a_profile_is_up_to_date() {
+    use crate::tests::links::{Folder, open, place, save, session, write};
+    let dir = Folder::new("jp2-profile");
+    let file = dir.file("photo.jp2");
+    write(&file, &with_profile(&exchanged_srgb()));
+    let mut s = session();
+    place(&mut s, &file);
+    let doc = dir.file("poster.vectorcraft");
+    save(&mut s, &doc);
+    let opened = open(&mut s, &doc);
+    assert_eq!((&opened["missingLinks"], &opened["modifiedLinks"]), (&json!([]), &json!([])), "{opened}");
+    let checked = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(checked["links"][0]["status"], "ok", "{checked}");
+    let d = &s.doc().unwrap().doc;
+    let blob = d.images.values().next().unwrap();
+    assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().icc, Some(exchanged_srgb()));
+}
+
+#[test]
+fn embedded_srgb_profile_keeps_checker_pixels() {
+    let file = with_profile(&vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap());
     assert_eq!(pixels(&file), COLORS);
     // A profile past 4 MiB is refused before the decoder reads the file.
     let mut big = vec![2, 0, 0];

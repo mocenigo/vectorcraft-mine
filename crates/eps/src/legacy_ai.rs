@@ -24,7 +24,8 @@
 //!   corner), painted `N n F f S s B b` (lower case closes first); guides `(N) *` before and after
 //!   the path (§6); fill rule `XR`; overprint `O`/`R`; stroke `w J j M d`.
 //! - Colours (§5.4): `g`/`G` (grey), `k`/`K` (CMYK), `Xa`/`XA` (`r g b`), `x`/`X` (a spot colour
-//!   at a tint). Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
+//!   at a tint), `Xx`/`XX` (one that an RGB document writes in RGB, `r g b (name) tint 1`).
+//!   Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
 //!   Bh` (`0 0 0 0 Bh` at the center, §3.5.5, §3.5.6), `1 (name) x y angle length 1 0 0 1 0 0 Bg`,
 //!   `f` (or `F`), and `0 BB`, or `2 BB` (`1 BB` open) to stroke it too.
 //! - Images (§8.1, §8.4): `%AI5_File:`, `%AI5_BeginRaster`,
@@ -42,7 +43,10 @@
 //!   revisable form is written: readers lay the type out again (§15.1). Fonts are named by their
 //!   PostScript names in `%%DocumentFonts` and `%%IncludeFont` (§3.1) and re-encoded to
 //!   Windows-1252 (`TE`, then `%AI3_BeginEncoding: _name name`, `TZ`, §3.3), the 8-bit encoding
-//!   strings are in.
+//!   strings are in. A run with a character outside Windows-1252 is set in the font's Japanese form,
+//!   `name-83pv-RKSJ-H` (§15.4.12), with its strings in that encoding
+//!   (<https://github.com/adobe-type-tools/cmap-resources>); a character that encoding lacks and
+//!   Windows-1252 has (é, €) is set in the font's Windows-1252 form.
 //! - Graphs (§17): a graph whose records VectorCraft's reader reads back as the same graph
 //!   (`crate::ai_graph`) as `%_Gs`, its functional records, its group with each series' group
 //!   followed by `%_2 column 0 0 Go`, and `%_GS`.
@@ -57,8 +61,9 @@
 //! radial gradients circular (the gradient matrix is relative to a canvas the specification
 //! doesn't size), transparent image pixels over white. Hidden objects go to a hidden layer of
 //! their own above their layer, are left out or show, as [`HiddenObjects`] says (in a hidden
-//! layer they stay where they are). Type that 8-bit text can't hold (characters outside
-//! Windows-1252, vertical type, ruby, inline graphics, gradient or pattern fills) is written as its
+//! layer they stay where they are). Type that text strings can't hold (characters outside
+//! Windows-1252 and the Japanese encoding, Japanese characters in a font without kana or without their glyphs,
+//! vertical type, ruby, inline graphics, gradient or pattern fills) is written as its
 //! outlines, and so is type with rotated characters (a text object has no character rotation), and
 //! all type with [`LegacyAiOptions::outline_text`]. Layer, spot color and gradient
 //! names and the title are written in Windows-1252 too, and a character outside it is written as
@@ -75,11 +80,12 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharPosition, CharStyle, CompositeFont, Document, FillLayer, ImageBlob, Justify, Node, NodeKind, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject,
+    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify,
+    LeadingModel, Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke;
 
+use crate::import::{JAPANESE, japanese_code, with_selectors};
 use crate::{ai_ops, latin, ps};
 
 mod encoding;
@@ -103,9 +109,9 @@ const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 const HEX_LINE: usize = 60;
 
 pub const SUBLAYERS: &str = "sublayers are written as groups in their top-level layer (legacy .ai files have no sublayers)";
-pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
+pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1 and its Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
 pub const ROTATED_TYPE: &str = "type with rotated characters is written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate characters)";
-pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, OpenType features, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists) are left out";
+pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics and mojikumi, kinsoku, burasagari and repeated-character processing settings) are left out";
 pub const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at (legacy .ai files don't have it)";
 pub const HIDDEN: &str = "hidden objects are left out (hidden layers are kept, hidden)";
 pub const HIDDEN_LAYER: &str = "hidden objects are moved to a hidden layer above their own (legacy .ai files can hide only layers)";
@@ -125,7 +131,8 @@ const HUE_STOPS: &str = "gradients mixed around the hue wheel are written in pro
 const PERCEPTUAL_STOPS: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256; legacy .ai gradients mix their stops' colors directly)";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGES: usize = 360;
-const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads) are written as filled outlines";
+const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads, characters of stretched or sheared type) are written as filled outlines";
+const TYPE_STROKES: &str = "strokes on the characters of stretched or sheared type that are too complex or too thin to outline are written as thick in every direction, and, where they still can't be outlined, as plain lines of one color, centered on the characters' edges and solid if their dash pattern is too complex";
 const IMAGE_ALPHA: &str = "transparent image pixels are written over white";
 const IMAGE_INK: &str = "colorized images other than black-and-white masks are written in RGB, without their spot color or overprint";
 const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
@@ -196,12 +203,26 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place
 /// the artboard by rounding the template box out to whole points put it too.
 pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
+    let (out, fallback) = stroke::with_lobe_fallback(|| export_legacy_ai_inner(doc, o));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Write the legacy editing program and its PostScript wrapper.
+fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
     }
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let drawn = doc.with_open_fills_hidden();
+    // The symbols, patterns and images that the art of placed documents uses.
+    let placed = drawn.with_placed_art();
+    let doc = placed.as_ref();
     // The document is y down; art space y up from the artboard's left edge, its top on a whole point.
     let (width, height) = (board.width(), board.height());
     let top = if (height - height.round()).abs() < 1e-6 { height.round() } else { height.ceil() };
@@ -217,11 +238,12 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
             layers += 1;
         }
     }
+    let symbols = doc.symbol_boxes();
     let art = doc
         .layers
         .iter()
         .filter(|l| l.visible)
-        .filter_map(|l| l.visual_bounds())
+        .filter_map(|l| l.visual_bounds_with(&symbols))
         .map(|b| to_art.transform_rect_bbox(b))
         .filter(|b| b.is_finite())
         .reduce(|a, b| a.union(b))
@@ -245,12 +267,17 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
     for (i, (name, _)) in w.spots.iter().enumerate() {
         let _ = writeln!(s, "{} {}", if i == 0 { "%%DocumentCustomColors:" } else { "%%+" }, latin_string(name));
     }
-    for (i, (name, cmyk)) in w.spots.iter().enumerate() {
+    for (i, (name, full)) in w.spots.iter().filter(|(_, full)| full.rgb.is_none()).enumerate() {
         s.push_str(if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &cmyk.map(f64::from));
+        ps::push_nums(&mut s, &full.cmyk.map(f64::from));
         let _ = writeln!(s, "{}", latin_string(name));
     }
-    for (i, (name, _)) in w.fonts.iter().enumerate() {
+    for (i, (name, rgb)) in w.spots.iter().filter_map(|(name, full)| Some((name, full.rgb?))).enumerate() {
+        s.push_str(if i == 0 { "%%RGBCustomColor: " } else { "%%+ " });
+        ps::push_nums(&mut s, &rgb.map(f64::from));
+        let _ = writeln!(s, "{}", latin_string(name));
+    }
+    for (i, writer::Font { name, .. }) in w.fonts.iter().enumerate() {
         let _ = writeln!(s, "{} {name}", if i == 0 { "%%DocumentFonts:" } else { "%%+" });
     }
     s.push_str("%AI5_FileFormat 3\n%AI3_ColorUsage: Color\n");

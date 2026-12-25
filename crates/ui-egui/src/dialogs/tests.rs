@@ -693,7 +693,7 @@ fn transform_each_absolute_shows_the_size_the_objects_share() {
     assert_eq!((num(&app, "absH"), num(&app, "absV")), (60.0, 20.0), "not the 170 pt the two together span");
 }
 
-/// Each object is measured by its own box, as the Transform panel and the Control bar show it: rotated circles of one size
+/// Each object is measured by its own box, rotated with it: rotated circles of one size
 /// read as that size, though their axis-aligned bounds differ by a hair (a rotated Bezier circle's bounding box runs
 /// slightly larger than the circle).
 #[test]
@@ -1326,6 +1326,7 @@ fn tool_options_opens_the_dialog_keys_its_params_text_names() {
     for part in field.split(", ").map(|part| part.trim_start_matches("and ")) {
         let (values, tools) = part.split_once(" for ").unwrap_or_else(|| panic!("`{part}` pairs no dialog value with tools"));
         let named = if tools.contains(' ') {
+            // test-lint: allow all-unguarded a split always gives at least one value, and an empty one is no tool
             assert!(values.split('|').all(|value| groups[0].split('|').any(|tool| tool == value)), "`{part}` names a non-transform tool");
             values
         } else {

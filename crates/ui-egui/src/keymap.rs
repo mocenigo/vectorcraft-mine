@@ -5,14 +5,16 @@
 //! Entry keys are VectorCraft's everywhere outside this module: a command id, `tool:<id>`, or
 //! `panel:<id>` for the Window menu item showing a panel (`window.panel {panel}`), `effect:<id>`
 //! for an Effect menu item, or `plugin:<id>` for a filter plug-in's Object › Plug-ins item
-//! (`plugin.dialog {id}`). Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
-//! `Comma`, `Period`, `~` for the backtick key, `=` for Plus with modifiers). Inside an
-//! [`Overrides`] keys and texts are the crate's.
+//! (`plugin.dialog {id}`). An opacity preset or a menu item with params of its own, such as a
+//! Type › Change Case item, is its command with its params (`type.changeCase {"case":"upper"}`), as
+//! [`CommandRef::key`] writes it. Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
+//! `Comma`, `Period`, `~` for the backtick key, `=` for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
 
-use std::sync::RwLock;
+use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
 
 use craft::keymap::{Binding, Chord, CommandDef, CommandKind, CommandRef, Key, Mods, Overrides, Platform, Scope};
-use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _};
+use craft::ui::runtime::commands::{self, ChromeCommand, CommandSet as _};
 use serde_json::{Value, json};
 
 use crate::shortcut_editor::{self, EffectItem, Entry, Snapshot};
@@ -64,6 +66,24 @@ fn command_in(key: &str, effects: &[EffectItem]) -> CommandRef {
     if let Some(id) = key.strip_prefix("plugin:") {
         return CommandRef::with_params("plugin.dialog", json!({ "id": id }));
     }
+    // Opacity entries use the parameterized engine command as their stored key, so each has its own binding.
+    if key.starts_with("transparency.set ")
+        && let Some(command) = CommandRef::parse_key(key)
+        && let Some(percent) = command.params.get("opacity").and_then(Value::as_u64)
+        && (10..=100).contains(&percent)
+        && percent.is_multiple_of(10)
+        && command.params.as_object().is_some_and(|params| params.len() == 1)
+    {
+        return command;
+    }
+    // The items of Type › Change Case run one command with a different `case`, so each is its own entry (#14628), and so
+    // is every other menu item with params of its own.
+    if key.contains(' ')
+        && let Some(command) = CommandRef::parse_key(key)
+        && shortcut_editor::has_item_row(&command.id, &command.params)
+    {
+        return command;
+    }
     // Tab's and Shift+Tab's panels toggles are the framework's chrome commands: only their chords toggle the panels
     // instead of moving focus.
     if let Some((_, chrome)) = CHROME.iter().find(|(entry, _)| *entry == key) {
@@ -71,6 +91,10 @@ fn command_in(key: &str, effects: &[EffectItem]) -> CommandRef {
     }
     CommandRef::new(key)
 }
+
+/// The items of Type › Change Case: (label, the `case` its `type.changeCase` runs with).
+pub(crate) const CHANGE_CASES: [(&str, &str); 4] =
+    [("UPPERCASE", "upper"), ("lowercase", "lower"), ("Title Case", "title"), ("Sentence case", "sentence")];
 
 /// The entry keys of Tab's Panels toggle (`window.dock`) and Shift+Tab's (`window.panels`), with the framework's
 /// chrome command each runs.
@@ -88,11 +112,49 @@ pub(crate) fn state_id(command: &CommandRef) -> &str {
     chrome_entry(command).unwrap_or(&command.id)
 }
 
-/// `overrides` with each Effect menu item's shortcut under the command its item runs while the
-/// menu holds `effects`: a shortcut saved while a plug-in effect was missing, or while it had
-/// options it no longer has, stays that effect's.
-pub(crate) fn effect_keys_in(overrides: &Overrides, effects: &[EffectItem]) -> Overrides {
+/// The entries of `overrides` that the keymap reads, each with its command: one per command, the plain key's, else the
+/// first other spelling of it (`edit.undo {}`).
+pub(crate) fn read_entries(overrides: &Overrides) -> impl Iterator<Item = (CommandRef, &[String])> {
+    let mut seen = HashSet::new();
+    overrides.iter().filter_map(move |(key, texts)| {
+        let command = CommandRef::parse_key(key)?;
+        let plain = command.key();
+        let read = key == plain || (overrides.get(&plain).is_none() && !seen.contains(&plain));
+        seen.insert(plain);
+        read.then_some((command, texts))
+    })
+}
+
+/// The bindings that the keymap on platform `p` takes from `texts`, an entry's in a set. It keeps a command's defaults
+/// when its entry has texts and none of them is one.
+pub(crate) fn usable_bindings(texts: &[String], p: Platform) -> impl Iterator<Item = Binding> {
+    let reserved = craft::keymap::reserved::system(p);
+    let is_reserved = move |chord: Chord| reserved.iter().any(|r| r.effective(p) == chord.effective(p));
+    let parsed = texts.iter().filter_map(|text| Binding::parse(text).ok());
+    parsed
+        .filter(move |b| in_known_scope(b) && b.trigger.chord().is_none_or(|chord| !is_reserved(chord) && (!b.trigger.is_hold() || holdable(chord))))
+}
+
+/// Whether the keymap takes a hold of `chord`: a letter, digit or symbol key other than the backtick, without Cmd or Ctrl.
+fn holdable(Chord { mods, key }: Chord) -> bool {
+    (key.is_letter() || key.is_digit() || key.is_symbol()) && key != Key::Backtick && !(mods.cmd || mods.ctrl)
+}
+
+/// Whether the keymap knows the scope of `binding`, which is no scope, the application's or that of a linked command set.
+/// The keymap drops a binding in any other scope (`No Such Panel: Alt+K`).
+fn in_known_scope(binding: &Binding) -> bool {
+    static LINKED: OnceLock<HashSet<Scope>> = OnceLock::new();
+    let linked = || commands::sets().into_iter().filter_map(|set| (set.defs)().ok()).flatten().map(|def| def.scope).collect();
+    binding.scope.as_ref().is_none_or(|scope| scope.is_app() || LINKED.get_or_init(linked).contains(scope))
+}
+
+/// `overrides` as the window's keymap takes them. Each Effect menu item's shortcut is under the
+/// command its item runs while the menu holds `effects`: a shortcut saved while a plug-in effect was
+/// missing, or while it had options it no longer has, stays that effect's. The Type tool's copies of
+/// app commands have no entry of their own ([`shortcut_editor::move_type_copies`]).
+pub(crate) fn overrides_in_use(overrides: &Overrides, effects: &[EffectItem]) -> Overrides {
     let mut out = overrides.clone();
+    shortcut_editor::move_type_copies(&mut out, platform());
     for (k, texts) in overrides.iter() {
         let entry = entry_of_stored(k);
         if !entry.starts_with("effect:") {
@@ -219,8 +281,9 @@ pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<Comma
         .into_iter()
         .map(|e| {
             let mut path: Vec<String> = e.group.split(" › ").filter(|s| !s.is_empty()).map(str::to_string).collect();
-            path.push(e.label.clone());
-            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), e.label.clone(), Scope::app()).with_path(path);
+            let label = shortcut_editor::composed_label(&e.key).unwrap_or_else(|| e.label.clone());
+            path.push(label.clone());
+            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), label, Scope::app()).with_path(path);
             if let Some(tool) = e.key.strip_prefix("tool:") {
                 def = def.with_kind(CommandKind::Tool { group: Some(tool.to_string()) });
             }
@@ -311,6 +374,8 @@ pub(crate) mod stored {
     /// [`legacy`] on platform `p`.
     pub(super) fn legacy_on(overrides: &Value, set: Option<&str>, holds: &Value, p: Platform) -> Profiles {
         let mut ov = from_value(overrides.clone());
+        // Mouse buttons go before the edit primaries are pinned, so an entry they leave empty gets its defaults there.
+        shortcut_editor::drop_clicks(&mut ov, p);
         // A hold on Zoom In expands its defaults without the shifted alias, which this old set never had.
         add_holds(&mut ov, holds);
         pin_edit_primaries(&mut ov, p);
@@ -609,7 +674,7 @@ mod tests {
                 let want = defaults_of(&e.key, p);
                 let got = km.default_bindings(&command_in(&e.key, &snapshot.effects));
                 assert_eq!(got, want, "{p:?} {}", e.key);
-                assert!(want.iter().all(|b| !km.is_reserved(&b.trigger.chord)), "{p:?} {}: a default on a reserved chord", e.key);
+                assert!(want.iter().all(|b| !km.reserves(&b.trigger)), "{p:?} {}: a default on a reserved chord", e.key);
             }
             let clear = km.default_bindings(&command_of("edit.clear"));
             assert!(clear.contains(&vc_binding("Backspace").unwrap()), "{p:?}: Clear has Backspace");
@@ -637,6 +702,19 @@ mod tests {
                 let moved = keymap(&stored::legacy_on(&json!({"tool:pen": alias}), None, &Value::Null, p));
                 assert_eq!(run(&moved, alias), Some(command_of("tool:pen")), "{p:?} saved {alias}");
                 assert_eq!(run(&moved, primary), Some(command_of(edit)), "{p:?} primary {edit} stays");
+            }
+        }
+    }
+
+    /// An old file's mouse-button binding goes before the alias rule runs, so Cut, Copy and Paste
+    /// load as if they had no saved binding and do not take back the function key another entry has.
+    #[test]
+    fn old_mouse_button_bindings_go_before_the_function_key_rule() {
+        for p in [Platform::Windows, Platform::Linux, Platform::Mac] {
+            for (alias, edit) in [("F2", "edit.cut"), ("F3", "edit.copy"), ("F4", "edit.paste")] {
+                let clicked = stored::legacy_on(&json!({edit: "Shift+MMB", "tool:pen": alias}), None, &Value::Null, p);
+                let plain = stored::legacy_on(&json!({"tool:pen": alias}), None, &Value::Null, p);
+                assert_eq!(clicked, plain, "{p:?} {edit}");
             }
         }
     }

@@ -503,6 +503,19 @@ fn mixed() -> (Document, Vec<NodeId>, NodeId, [NodeId; 5]) {
 /// the same bytes. One that lists kinds is given those objects too, in paint order, under the same
 /// rules (hidden and locked ones left out, selected ones or ones in a selected layer).
 #[test]
+fn scoped_filter_skips_compounds_with_protected_members() {
+    let (mut doc, _, layer, _) = mixed();
+    let visible = Node::path(doc.alloc_id(), square(0.0), Appearance::default());
+    let mut locked = Node::path(doc.alloc_id(), square(10.0), Appearance::default());
+    locked.locked = true;
+    let kind = NodeKind::Compound { children: vec![Arc::new(visible), Arc::new(locked)], rule: FillRule::NonZero };
+    let compound = Node::new(doc.alloc_id(), kind);
+    let id = doc.insert(Some(layer), usize::MAX, compound).unwrap();
+    assert!(filter_targets_within(&doc, &[id], &InputKind::ALL).is_empty());
+    assert_eq!(filter_targets(&doc, &[id]), [id]);
+}
+
+#[test]
 fn legacy_filter_input_bytes_are_unchanged() {
     let (mut d, ids, layer, [text, embedded, linked, star, ghost]) = mixed();
     assert_eq!(filter_targets(&d, &[layer]), ids);
@@ -562,6 +575,22 @@ fn declared_type_input_has_bounded_runs_and_paragraph_styles() {
         let given = o["text"]["runs"].as_array().unwrap().len();
         assert_eq!((given, o["text"]["paragraphs"].as_array().unwrap().is_empty()), (if truncated { 0 } else { n }, truncated), "{n} runs");
     }
+}
+
+/// The pixels of an image in an embedded RGB profile are the colors it shows, in sRGB.
+#[test]
+fn an_image_with_a_profile_gives_its_pixels_in_srgb() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    let (mut d, _, _, [_, embedded, ..]) = mixed();
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 128].repeat(2);
+    let img = Image::from_u8(2, 1, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc));
+    let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+    assert_ne!(shown, numbers);
+    d.images.insert("e".into(), ImageBlob::png(craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap()));
+    let e = encode_read_only(&d, d.node(embedded).unwrap()).unwrap();
+    assert_eq!(craft_vectorcraft_format::base64::decode(e["pixelsBase64"].as_str().unwrap()).unwrap(), shown);
 }
 
 /// An embedded image comes with its pixels when they are small; a linked image never does, and
@@ -762,7 +791,7 @@ fn an_image_that_cannot_be_given_is_not_decoded() {
         (cmyk, within(12), false, 1, "CMYK that fits"),
     ] {
         DECODES.with(|n| n.set(0));
-        let (bytes, _) = encode_input_within(&d, &[id], &[InputKind::Image], left).unwrap();
+        let (bytes, _) = encode_input_within(&d, &[id], &[InputKind::Image], None, left).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["objects"][0]["pixelsOmitted"], json!(omitted), "{what}");
         assert_eq!(DECODES.with(|n| n.get()), decodes, "{what}");
@@ -784,7 +813,7 @@ fn an_image_that_fails_to_decode_takes_from_the_total() {
         let omitted = |pixels: usize| {
             DECODES.with(|n| n.set(0));
             let left = Allowance { pixels, ..Allowance::FULL };
-            let (bytes, _) = encode_input_within(&d, &[bad, embedded], &[InputKind::Image], left).unwrap();
+            let (bytes, _) = encode_input_within(&d, &[bad, embedded], &[InputKind::Image], None, left).unwrap();
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             (v["objects"][0]["pixelsOmitted"].clone(), v["objects"][1]["pixelsOmitted"].clone(), DECODES.with(|n| n.get()))
         };
@@ -808,6 +837,129 @@ fn runs_in_one_paragraph_keep_their_own_leading() {
     assert_eq!(o["text"]["runs"][0]["style"]["leading"], json!(14.0));
     assert_eq!((&o["text"]["runs"][1]["text"], &o["text"]["runs"][1]["style"]["leading"]), (&json!("b"), &Value::Null));
     assert_eq!(o["text"]["paragraphs"].as_array().unwrap().len(), 1);
+}
+
+/// The selection of `ids` with `anchors` and `segments` picked on some of them.
+fn picking(ids: &[NodeId], anchors: &[(NodeId, &[(usize, usize)])], segments: &[(NodeId, &[(usize, usize)])]) -> Selection {
+    let mut s = Selection::default();
+    s.set(ids.iter().copied());
+    s.anchors.extend(anchors.iter().map(|(id, a)| (*id, a.iter().copied().collect())));
+    s.segments.extend(segments.iter().map(|(id, a)| (*id, a.iter().copied().collect())));
+    s
+}
+
+/// Each object of the input given for `ids` with `selection`: its `selected`.
+fn given_picks(d: &Document, ids: &[NodeId], selection: &Selection) -> Vec<Option<Value>> {
+    let (bytes, _) = encode_input_picked(d, ids, &[], Some(selection), usize::MAX).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    v["objects"].as_array().unwrap().iter().map(|o| o.get("selected").cloned()).collect()
+}
+
+/// An object with picked anchors or segments says which, by their numbers in its path; one selected
+/// whole has no `selected`. The ends of a picked segment, which the selection holds with it, are not
+/// given as picked anchors.
+#[test]
+fn an_input_says_which_anchors_and_segments_are_picked() {
+    let (d, ids, _) = doc();
+    // B: an anchor. C: the closing segment, whose ends are anchors 3 and 0, and anchor 1.
+    let s = picking(&ids, &[(ids[1], &[(0, 2)]), (ids[2], &[(0, 0), (0, 1), (0, 3)])], &[(ids[2], &[(0, 3)])]);
+    assert_eq!(
+        given_picks(&d, &ids, &s),
+        [None, Some(json!({"anchors": [[0, 2]], "segments": []})), Some(json!({"anchors": [[0, 1]], "segments": [[0, 3]]}))]
+    );
+    assert_eq!(encode_picked(d.node(ids[1]).unwrap(), Some(&s)).unwrap()["selected"], json!({"anchors": [[0, 2]], "segments": []}));
+}
+
+/// Picks the path doesn't have, as after an edit from outside, are left out: with none left the
+/// object has no `selected`. An open path has no segment after its last anchor.
+#[test]
+fn picks_a_path_does_not_have_are_left_out() {
+    let (mut d, ids, layer) = doc();
+    let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(10.0, 50.0), Point::new(20.0, 50.0)], false));
+    let n = Node::path(d.alloc_id(), line, Appearance::default());
+    let open = d.insert(Some(layer), usize::MAX, n).unwrap();
+    let s = picking(&[ids[0], ids[1], open], &[(ids[0], &[(0, 4), (1, 0)]), (ids[1], &[(0, 1), (7, 7)]), (open, &[(0, 0)])], &[(open, &[(0, 2)])]);
+    assert_eq!(
+        given_picks(&d, &[ids[0], ids[1], open], &s),
+        [None, Some(json!({"anchors": [[0, 1]], "segments": []})), Some(json!({"anchors": [[0, 0]], "segments": []}))]
+    );
+}
+
+/// The picks on a compound path's members are numbered as the subpaths of its one `path`, the
+/// members' in order.
+#[test]
+fn picks_on_a_compound_member_are_numbered_in_the_compound_path() {
+    let (mut d, _, layer) = doc();
+    let two = PathData::new(square(0.0).subpaths.iter().chain(square(20.0).subpaths.iter()).cloned().collect());
+    let first = Node::path(d.alloc_id(), two, Appearance::default());
+    let second = Node::path(d.alloc_id(), square(40.0), Appearance::default());
+    let (first_id, second_id) = (first.id, second.id);
+    let compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(first), Arc::new(second)], rule: FillRule::EvenOdd });
+    let id = d.insert(Some(layer), usize::MAX, compound).unwrap();
+    let s = picking(&[id], &[(first_id, &[(1, 3)]), (second_id, &[(0, 1), (0, 2)])], &[(second_id, &[(0, 1)])]);
+    assert_eq!(given_picks(&d, &[id], &s), [Some(json!({"anchors": [[1, 3]], "segments": [[2, 1]]}))]);
+    // The numbers find the anchors in the path the object comes with.
+    let o = encode(d.node(id).unwrap()).unwrap();
+    assert_eq!(o["path"]["subpaths"][2]["anchors"][1]["p"], json!([50.0, 0.0]));
+}
+
+/// An object handed back with its `selected` changes nothing, and picks a plug-in makes up are
+/// not read.
+#[test]
+fn picks_handed_back_change_nothing() {
+    let (mut d, ids, _) = doc();
+    let s = picking(&ids, &[(ids[0], &[(0, 1)])], &[]);
+    let (bytes, _) = encode_input_picked(&d, &ids, &[], Some(&s), usize::MAX).unwrap();
+    let before = d.clone();
+    for made_up in [None, Some(json!({"anchors": [[9, 9]]})), Some(json!("all"))] {
+        let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(m) = made_up {
+            v["objects"][0]["selected"] = m;
+        }
+        let out = decode_json(v).unwrap();
+        apply_output(&mut d, &ids, out, None, &keep).unwrap();
+        assert!(d.layers == before.layers);
+    }
+}
+
+/// The picks count toward the most bytes an input may be. An input that fits only without them has
+/// none and says so, also when they are on an object before the one that has no room; one that
+/// doesn't fit at all fails the run.
+#[test]
+fn picks_past_the_input_limit_are_omitted() {
+    let (d, ids, _) = doc();
+    let s = picking(&ids, &[(ids[0], &[(0, 0), (0, 1), (0, 2)])], &[]);
+    let (bytes, _) = encode_input_picked(&d, &ids, &[], Some(&s), usize::MAX).unwrap();
+    assert_eq!(encode_input_picked(&d, &ids, &[], Some(&s), bytes.len()).unwrap().0, bytes, "the exact size fits");
+    let (under, _) = encode_input_picked(&d, &ids, &[], Some(&s), bytes.len() - 1).unwrap();
+    let mut whole: Value = serde_json::from_slice(&encode_input(&d, &ids)).unwrap();
+    whole["selectedOmitted"] = json!(true);
+    assert_eq!(serde_json::from_slice::<Value>(&under).unwrap(), whole);
+    // Never without picks and without saying so.
+    let e = encode_input_picked(&d, &ids, &[], Some(&s), under.len() - 1).unwrap_err();
+    assert!(matches!(&e, Error::Limit(m) if m == crate::runtime::SELECTION_TOO_LARGE), "{e}");
+}
+
+/// Picks don't take the room of an image's pixels: where only one of the two fits, the pixels are
+/// given. Where the pixels don't fit without the picks either, the picks are given.
+#[test]
+fn picks_do_not_take_the_room_of_pixels() {
+    let (mut d, ids, layer) = doc();
+    // 1,600 bytes of pixels, far more than the picks take.
+    d.images.insert("i".into(), ImageBlob::png(png(20, 20)));
+    let image = image_node(&mut d, "i", (20, 20), None);
+    let image = d.insert(Some(layer), usize::MAX, image).unwrap();
+    let order = [ids[0], image];
+    let s = picking(&order, &[(ids[0], &[(0, 0), (0, 1), (0, 2)])], &[]);
+    let read = |capacity: usize| {
+        let (bytes, _) = encode_input_picked(&d, &order, &[InputKind::Image], Some(&s), capacity).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        (v["objects"][0].get("selected").is_some(), v["objects"][1].get("pixelsBase64").is_some(), v.get("selectedOmitted").is_some())
+    };
+    let (whole, _) = encode_input_with(&d, &order, &[InputKind::Image], usize::MAX).unwrap();
+    assert_eq!(read(usize::MAX), (true, true, false));
+    assert_eq!(read(whole.len() + PICKS_OMITTED.len()), (false, true, true));
+    assert_eq!(read(whole.len() - 500), (true, false, false));
 }
 
 /// Each read-only object's place in the input holds that object, pixels included, and the input's
@@ -882,7 +1034,8 @@ fn input_totals_cover_images_and_type_in_order() {
     let size: usize = ["runs", "paragraphs"].iter().map(|k| one["text"][k].to_string().len() - 2).sum();
     // A 2 × 1 image is 12 characters of base64: two fit 30, the third doesn't.
     let ids = [text, text2, embedded, image2, image3];
-    let (bytes, read_only) = encode_input_within(&d, &ids, &InputKind::ALL, Allowance { pixels: 30, text: size, input: usize::MAX }).unwrap();
+    let left = Allowance { pixels: 30, text: size, input: usize::MAX };
+    let (bytes, read_only) = encode_input_within(&d, &ids, &InputKind::ALL, None, left).unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let objects = v["objects"].as_array().unwrap();
     assert_eq!(objects.len(), 5);
@@ -1171,6 +1324,74 @@ fn writable() -> (Document, Vec<NodeId>, Vec<u8>, ReadOnlySpans, [NodeId; 5]) {
     (d, targets, bytes, read_only, extra)
 }
 
+#[test]
+fn typed_filter_deletion_requires_an_explicit_scoped_input_and_declared_kind() {
+    let (mut doc, targets, bytes, read_only, [text, embedded, linked, star, ghost]) = writable();
+    let retained = |id: NodeId| json!({"id": id.0});
+    let remove = |id: NodeId| json!({"id": id.0, "delete": true});
+    let decode =
+        |output: Value, deletes: &[InputKind]| decode_output_with_typed_edits(output.to_string().as_bytes(), &bytes, &read_only, &[], deletes);
+    let all = &InputKind::ALL;
+    for (entry, deletes, reason) in [
+        (Some(remove(text)), &[][..], "not listed in `deleteInputs`"),
+        (None, &all[..], "a read-only object was left out"),
+        (Some(remove(NodeId(u64::MAX))), &all[..], "id of a typed input object"),
+        (Some(remove(targets[0])), &all[..], "id of a typed input object"),
+        (Some(json!({"id": text.0, "delete": false})), &all[..], "`delete: true`"),
+        (Some(json!({"id": text.0, "delete": true, "name": "Both"})), &all[..], "`delete: true`"),
+    ] {
+        let mut objects = vec![retained(embedded), retained(linked), retained(star), retained(ghost)];
+        objects.extend(entry);
+        let err = decode(json!({"objects": objects}), deletes).unwrap_err().to_string();
+        assert!(err.contains(reason), "{err}");
+    }
+    let repeated = json!({"objects": [remove(text), retained(text), retained(embedded), retained(linked), retained(star), retained(ghost)]});
+    assert!(decode(repeated, all).unwrap_err().to_string().contains("listed twice"));
+
+    let output = json!({"objects": [remove(text), remove(embedded), retained(linked), remove(star), retained(ghost)]});
+    let out = decode(output, all).unwrap();
+    let mut changed = doc.clone();
+    changed.node_mut(text).unwrap().locked = true;
+    let before = changed.clone();
+    let err = apply_output(&mut changed, &targets, out.objects.clone(), None, &keep).unwrap_err().to_string();
+    assert!(err.contains("can no longer be deleted"), "{err}");
+    assert_eq!(changed, before);
+
+    assert_eq!(apply_output(&mut doc, &targets, out.objects, None, &keep).unwrap(), [linked, ghost]);
+    for removed in [text, embedded, star] {
+        assert!(doc.node(removed).is_none());
+    }
+    for kept in [linked, ghost] {
+        assert!(doc.node(kept).is_some());
+    }
+}
+
+#[test]
+fn explicitly_deleted_inputs_keep_their_position_for_new_output_objects() {
+    let (mut doc, ids, base_layer, [text, ..]) = mixed();
+    let layer = doc.add_layer(Some("Other"));
+    let mut anchor = doc.node(text).unwrap().clone();
+    anchor.id = doc.alloc_id();
+    let text = doc.insert(Some(layer), usize::MAX, anchor).unwrap();
+    let source = ids[0];
+    let targets = [source, text];
+    let (bytes, spans) = encode_input_with(&doc, &targets, &[InputKind::Type], usize::MAX).unwrap();
+
+    let out = json!({"objects": [
+        {"id": source.0},
+        {"id": text.0, "delete": true},
+        {"name": "Replacement", "path": square(0.0)}
+    ]});
+    let out = decode_output_with_typed_edits(out.to_string().as_bytes(), &bytes, &spans, &[], &[InputKind::Type]).unwrap();
+    let selected = apply_output(&mut doc, &targets, out.objects, None, &keep).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0], source);
+    assert!(doc.node(text).is_none());
+    assert_eq!(doc.layer_of(source), Some(base_layer));
+    assert_eq!(doc.layer_of(selected[1]), Some(layer));
+    assert_eq!(names(&doc, layer), ["Replacement"]);
+}
+
 /// Decodes `out` for [`writable`]'s input with `writes` and applies it to `d`.
 fn write_out(
     d: &mut Document,
@@ -1285,6 +1506,18 @@ fn bad_writes_are_refused_naming_the_object_and_the_field() {
             json!({"text": {"runs": styled(&|s| s["size"] = json!(5000))}}),
             &InputKind::ALL,
             "text.runs[0].style.size: `size` must be from 0.1 to 1296".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuCharsBefore"] = json!(2.5))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuCharsBefore: `warichuCharsBefore` must be a whole number from 1 to 10".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuLines"] = json!(-1))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuLines: `warichuLines` must be a whole number from 1 to 6".into(),
         ),
         (text, json!({"text": {"runs": styled(&|s| s["size"] = json!("big"))}}), &InputKind::ALL, "text.runs[0].style:".into()),
         (

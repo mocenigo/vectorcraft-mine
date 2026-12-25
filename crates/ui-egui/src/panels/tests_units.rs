@@ -115,8 +115,6 @@ fn dialog_lengths_show_in_the_general_unit() {
     // their fields as the dialogs do, so the dialog shows its length where nothing selected shows the same one.
     run(&mut window.app(), "select.set", json!({"ids": []}));
     crate::dialogs::open_tool_dialog(&mut window.app(), "rectangle", json!({"x": 0, "y": 0}));
-    // The held dialog shows from the frame after the one it opened in.
-    window.frame();
     window.frame();
     let shows_mm = |window: &Panel, pt: f64| window.shows_value_with(|v| reads(Some(v.to_owned()), Unit::Millimeters, pt));
     assert!(shows_mm(&window, 100.0), "Rectangle");
@@ -127,6 +125,68 @@ fn dialog_lengths_show_in_the_general_unit() {
     let x = vectorcraft_effects::default_params("stylize.dropShadow").unwrap()["x"].as_f64().unwrap();
     assert!(shows_mm(&window, x), "Drop Shadow");
     cancel_dialog(&mut window.app());
+}
+
+/// The dialog that playback shows for a recorded step has a shape's size in the General unit and a stroke's weight in
+/// the Stroke unit.
+#[test]
+fn a_recorded_steps_distances_show_in_their_units() {
+    use super::actions::tests_support::{action, push_set, set_dialog};
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+    let mut app = app_with_rect();
+    general_mm(&mut app);
+    app.run("prefs.set", json!({"key": "unitsStroke", "value": "inches"})).unwrap();
+    app.ui.actions = Default::default();
+    let rectangle = action("Draw", &[("shape.rectangle", json!({"x": 0, "y": 0, "width": 37, "height": 41}))]);
+    let each = |relative: bool| action("Each", &[("object.transformEach", json!({"relative": relative, "scaleH": 53, "moveH": 43}))]);
+    // A command with a dialog of its own, which shows its distances in the General unit.
+    let dashes = action("Dashes", &[("addon.pathtools.divideDashes", json!({"dash": 47, "gap": 59}))]);
+    push_set(&mut app, "Set", vec![rectangle, action("Stroke", &[("stroke.set", json!({"weight": 7}))]), each(false), each(true), dashes]);
+    app.run(actions::STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(egui::vec2(1440.0, 900.0));
+    // Transform Each's scales are sizes when they are absolute, and percentages when they are relative.
+    let mm = Unit::Millimeters;
+    let cases = [
+        (0, mm, [37.0, 41.0], true),
+        (1, Unit::Inches, [7.0, 7.0], true),
+        (2, mm, [43.0, 53.0], true),
+        (3, mm, [43.0, 53.0], false),
+        (4, mm, [47.0, 59.0], true),
+    ];
+    for (at, unit, distances, second) in cases {
+        actions::play(&mut window.app(), 0, at).unwrap();
+        window.frame();
+        let shown = distances.map(|pt| window.shows_value_with(|v| reads(Some(v.to_owned()), unit, pt)));
+        assert_eq!(shown, [true, second], "action {at}: {distances:?} pt in {unit:?}");
+        if at == 3 {
+            // The unit follows the dialog's own Relative box.
+            set_dialog::<HostedParamDialog>(&mut window.app(), "relative", json!(false));
+            window.frame();
+            assert!(window.shows_value_with(|v| reads(Some(v.to_owned()), mm, 53.0)), "an absolute scale is a size");
+        }
+        cancel_dialog(&mut window.app());
+        // The frame after the close still began with the dialog's layer shown.
+        window.frame();
+        window.frame();
+    }
+}
+
+/// A step recorded with a whole number shows the fraction that is typed in its place.
+#[test]
+fn a_recorded_steps_whole_number_takes_a_fraction() {
+    use super::actions::tests_support::{action, push_set, set_dialog};
+    let mut app = app_with_rect();
+    app.ui.actions = Default::default();
+    push_set(&mut app, "Set", vec![action("Turn", &[("object.rotate", json!({"angle": 45}))])]);
+    app.run(actions::STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(egui::vec2(1440.0, 900.0));
+    actions::play(&mut window.app(), 0, 0).unwrap();
+    window.frame();
+    set_dialog::<HostedParamDialog>(&mut window.app(), "angle", json!(22.5));
+    window.frame();
+    assert!(window.shows_value_with(|v| v.starts_with("22.5")), "{:?}", window.values());
 }
 
 #[test]
@@ -242,6 +302,38 @@ fn a_typed_millimeter_width_gives_the_nearest_size_a_pixel_aligned_rectangle_tak
         let width = p.app().selection_box().unwrap().rect.width();
         assert!((width - pt).abs() < 1e-9, "aligned {aligned}: {width} pt");
         assert!(reads(p.value("Width"), Unit::Millimeters, pt), "aligned {aligned}: {:?}", p.value("Width"));
+    }
+}
+
+/// A hexagon with 30 mm sides stands 51.96 mm wide and 60 mm high; turned 90°, it shows 60 mm wide and 51.96 mm
+/// high in the Transform panel, Properties and the Control bar, and a height typed there sets the height it takes on
+/// the page while the width stays.
+#[test]
+fn a_quarter_turn_shows_and_takes_the_size_on_the_page() {
+    let side = 72.0 / 25.4 * 30.0;
+    let (narrow, tall) = (side * 3f64.sqrt(), 2.0 * side);
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+    let shows: [(&str, Show); 3] = [("Transform", transform::show), ("Properties", crate::panels::properties::show), ("Control bar", bar)];
+    for (name, show) in shows {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({"width": 300, "height": 300, "units": "Millimeters"}));
+        general_mm(&mut app);
+        run(&mut app, "shape.polygon", json!({"cx": 150, "cy": 150, "radius": side, "sides": 6}));
+        let mut p = Panel::new(app, show);
+        // The Control bar spans the window.
+        p.room(egui::vec2(1600.0, 400.0));
+        let size = |p: &Panel| (p.value("Width"), p.value("Height"));
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, narrow) && reads(h.clone(), Unit::Millimeters, tall), "{name}: {w:?} x {h:?}");
+        p.app().run("object.rotate", json!({"angle": 90})).unwrap();
+        p.frame();
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, tall) && reads(h.clone(), Unit::Millimeters, narrow), "{name}: {w:?} x {h:?}");
+        p.type_into("Height", "40");
+        let b = p.app().session.selection_page_bounds().unwrap();
+        let mm = |v: f64| Unit::Millimeters.from_pt(v);
+        assert!((mm(b.height()) - 40.0).abs() < 1e-6 && (mm(b.width()) - 60.0).abs() < 1e-6, "{name}: {b:?}");
+        assert!(reads(p.value("Height"), Unit::Millimeters, b.height()), "{name}: {:?}", p.value("Height"));
     }
 }
 

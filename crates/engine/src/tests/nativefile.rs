@@ -128,7 +128,114 @@ fn preview_is_at_most_1024_pixels() {
     let png = vectorcraft_format::preview(&bytes).expect("a preview");
     let img = craft_image_codecs::decode(&png).unwrap();
     assert_eq!(img.dimensions(), (1024, 512), "the 400×200 artboard fitted into 1024 px");
-    assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_none(), "off by default");
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({"preview": false}))).is_none(), "false leaves it out");
+}
+
+#[test]
+fn a_save_embeds_the_preview_unless_told_not_to() {
+    let mut s = session();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!((&options["options"]["preview"]["default"], &options["options"]["preview"]["value"]), (&json!(true), &json!(true)));
+    let by_default = saved(&mut s, json!({}));
+    assert!(vectorcraft_format::preview(&by_default).is_some(), "a save without options embeds it");
+    let template = bytes_of(&s.execute("file.saveAsTemplate", &json!({})).unwrap());
+    assert!(vectorcraft_format::preview(&template).is_some(), "so does a template");
+    let without = saved(&mut s, json!({"preview": false}));
+    assert!(vectorcraft_format::preview(&without).is_none());
+    assert!(without.len() < by_default.len(), "{} bytes against {}", without.len(), by_default.len());
+    let other = saved(&mut s, json!({"useRememberedOptions": false}));
+    assert!(vectorcraft_format::preview(&other).is_some(), "the format default");
+    let serialized = bytes_of(&s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap());
+    assert!(vectorcraft_format::preview(&serialized).is_some(), "the encoder's default too");
+    let bare = bytes_of(&s.execute("document.serialize", &json!({"format": "vectorcraft", "preview": false})).unwrap());
+    assert!(vectorcraft_format::preview(&bare).is_none());
+    for bad in [json!({"preview": "yes"}), json!({"preview": 1})] {
+        assert!(s.execute("document.save", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_remembered_preview_choice_is_kept() {
+    let dir = tmp_dir("preview-remembered");
+    let mut s = session();
+    let path = dir.join("a.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "preview": false})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none(), "the next Save keeps false");
+    s.execute("document.save", &json!({"compress": true})).unwrap();
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none(), "so does a Save given other options");
+    // A new document starts from the last native save's choice.
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["preview"]["value"], false);
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_none(), "and saves as it shows");
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({"useRememberedOptions": false}))).is_some(), "unless told to use the defaults");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reopening_a_native_file_keeps_its_preview() {
+    let dir = tmp_dir("preview-reopen");
+    let mut s = session();
+    let a = dir.join("a.vectorcraft");
+    let b = dir.join("b.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": a, "preview": true})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("file.saveAs", &json!({"path": b, "preview": false})).unwrap();
+    s.execute("document.open", &json!({"path": a})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({})).unwrap();
+    assert_eq!(options["options"]["preview"]["value"], true, "the file's own choice, not the last save's");
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(vectorcraft_format::preview(&std::fs::read(&a).unwrap()).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_a_native_file_without_a_preview_leaves_the_choice_unset() {
+    let bytes = saved(&mut session(), json!({"preview": false}));
+    let mut s = Session::new();
+    open(&mut s, "a.vectorcraft", &bytes);
+    assert!(!s.doc().unwrap().save_options.contains_key("preview"));
+    assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_some());
+}
+
+#[test]
+fn reverting_to_a_native_file_without_a_preview_clears_the_choice() {
+    let dir = tmp_dir("preview-revert");
+    let mut s = session();
+    let path = dir.join("a.vectorcraft");
+    let copy = dir.join("b.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "preview": true})).unwrap();
+    s.execute("file.saveCopy", &json!({"path": copy, "preview": false})).unwrap();
+    std::fs::write(&path, std::fs::read(&copy).unwrap()).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().save_options.contains_key("preview"));
+
+    s.prefs.native_save_options.insert("preview".into(), json!(false));
+    let result = s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(result["path"], json!(path));
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reverting_to_a_native_file_without_a_preview_preserves_an_explicit_false() {
+    let dir = tmp_dir("preview-revert-false");
+    let mut s = session();
+    let path = dir.join("a.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "preview": false})).unwrap();
+    s.prefs.native_save_options.insert("preview".into(), json!(true));
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().save_options["preview"], json!(false));
+
+    let result = s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(result["path"], json!(path));
+    assert!(vectorcraft_format::preview(&std::fs::read(&path).unwrap()).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -263,6 +370,84 @@ fn a_version_1_documents_twist_turns_as_it_was_saved() {
     let older = json_of(&saved(&mut s, json!({"version": 3})));
     assert_eq!(older["document"]["version"], 1);
     assert!(older.to_string().contains(r#""angle":45.0"#), "{older}");
+}
+
+/// A session with a document at 300 ppi whose square has `effect` and which has a graphic style with
+/// it too.
+fn with_effect(effect: vectorcraft_doc::Effect) -> Session {
+    use vectorcraft_doc::{Appearance, Document, GraphicStyle, Node};
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 300.0;
+    let mut look = Appearance::default_art();
+    look.effects.push(effect);
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 60.0, 60.0));
+    d.insert(Some(l), 0, Node::path(id, square, look.clone())).unwrap();
+    d.graphic_styles.push(GraphicStyle::new("G", look));
+    let mut s = Session::new();
+    open(&mut s, "effect.vectorcraft", &vectorcraft_format::save_file(&d));
+    s
+}
+
+/// The warnings in reply `r` that name `effect`.
+fn warnings_of(r: &Value, effect: &str) -> usize {
+    r["warnings"].as_array().expect("warnings").iter().filter(|w| w.as_str().is_some_and(|w| w.contains(effect))).count()
+}
+
+/// An app that reads only versions below 5 takes Pucker & Bloat amounts up to 100% as they are
+/// here: a file for it with a larger one says so once, and the open document keeps its amount.
+#[test]
+fn a_save_for_an_older_version_warns_of_pucker_bloat_amounts_it_cannot_hold() {
+    const NAME: &str = "Pucker & Bloat";
+    let session = |amount: f64, visible: bool| {
+        let params = json!({"amount": amount});
+        with_effect(vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params, visible })
+    };
+    let amount = |s: &Session| {
+        let square = s.doc().unwrap().doc.layers[0].children().and_then(|c| c.first()).cloned().unwrap();
+        square.appearance.effects[0].params["amount"].as_f64()
+    };
+    for (percent, visible, capped) in [(150.0, true, true), (-150.0, true, true), (150.0, false, true), (100.0, true, false), (-100.0, true, false)] {
+        for version in 1..=vectorcraft_format::VERSION {
+            let mut s = session(percent, visible);
+            let r = s.execute("file.saveCopy", &json!({"version": version})).unwrap();
+            let warned = usize::from(capped && version < 5);
+            assert_eq!(warnings_of(&r, NAME), warned, "{percent}%, visible: {visible}, version {version}: {}", r["warnings"]);
+            assert_eq!(amount(&s), Some(percent), "version {version}: the open document keeps its amount");
+        }
+    }
+    // The other ways to a native file: one written to a path as it is encoded, a template and an export.
+    let dir = tmp_dir("pucker-bloat");
+    for (command, params) in [
+        ("file.saveCopy", json!({"path": dir.join("copy.vectorcraft")})),
+        ("document.save", json!({"path": dir.join("saved.vectorcraft")})),
+        ("file.saveAsTemplate", json!({"path": dir.join("template.vctemplate")})),
+        ("file.saveAsTemplate", json!({})),
+        ("document.serialize", json!({"format": "vectorcraft"})),
+    ] {
+        for (version, warned) in [(4, 1), (5, 0)] {
+            let mut p = params.clone();
+            p["version"] = json!(version);
+            let r = session(150.0, true).execute(command, &p).unwrap();
+            assert_eq!(warnings_of(&r, NAME), warned, "{command} {p}: {}", r["warnings"]);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app that reads only versions below 4 takes Color Halftone radii of 4 to 127 pt: 8 px at 300 ppi
+/// is under that and is reported, 20 px is within it.
+#[test]
+fn a_save_for_an_older_version_warns_of_halftone_radii_it_cannot_hold() {
+    for (radius, limited) in [(8.0, true), (20.0, false)] {
+        for version in 1..=vectorcraft_format::VERSION {
+            let params = json!({"maxRadius": radius});
+            let mut s = with_effect(vectorcraft_doc::Effect { id: "pixelate.colorHalftone".into(), params, visible: true });
+            let r = s.execute("file.saveCopy", &json!({"version": version, "preview": false, "pdfCompatible": false})).unwrap();
+            let warned = usize::from(limited && version < 4);
+            assert_eq!(warnings_of(&r, "Color Halftone"), warned, "{radius} px, version {version}: {}", r["warnings"]);
+        }
+    }
 }
 
 /// A save records the date the document was made in, so the same commands twice gave different

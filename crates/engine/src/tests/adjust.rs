@@ -28,7 +28,7 @@ pub(crate) fn fill_hex(n: &Node) -> String {
 }
 
 /// A selected embedded 4×4 red image.
-fn red_image(s: &mut Session) -> NodeId {
+pub(crate) fn red_image(s: &mut Session) -> NodeId {
     let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
     let mut png = vec![];
     {
@@ -91,9 +91,7 @@ fn the_effects_are_in_the_catalog_under_color_adjustments() {
     let v = s.execute("effect.list", &json!({})).unwrap();
     let ids: Vec<&str> =
         v["catalog"].as_array().unwrap().iter().filter(|e| e["menu"][1] == "Color Adjustments").map(|e| e["id"].as_str().unwrap()).collect();
-    for id in vectorcraft_render::effects::ADJUSTMENTS {
-        assert!(ids.contains(&id), "{id} in {ids:?}");
-    }
+    assert_eq!(ids, vectorcraft_render::effects::ADJUSTMENTS, "in menu order");
 }
 
 #[test]

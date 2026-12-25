@@ -99,6 +99,22 @@ fn missing_fonts_are_listed_symbols_included() {
     assert!(matches!(Session::new().execute("text.missingFonts", &json!({})), Err(EngineError::Disabled(..))));
 }
 
+/// A document uses a font that its type names, also in the art of a symbol, by family and style in any letter case.
+#[test]
+fn a_document_uses_the_fonts_its_type_names() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    text(&mut s, 20.0, "No Such Font Family", "Bold");
+    let id = text(&mut s, 60.0, "Symbol Only Family", "Regular");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("symbol.new", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let uses = |family, styles: &[&str]| fontfiles::uses_font(&s.doc().unwrap().doc, family, styles);
+    assert!(uses("No Such Font Family", &["Bold"]) && uses(" no such font family", &["Regular", "bold"]));
+    assert!(uses("Symbol Only Family", &["Regular"]));
+    assert!(!uses("No Such Font Family", &["Regular"]) && !uses("No Such Font", &["Bold"]) && !uses("No Such Font Family", &[]));
+}
+
 /// A font whose name is longer than 256 bytes is left out of the list, and a search for the fonts
 /// listed finds the other fonts' files.
 #[test]
@@ -481,6 +497,87 @@ fn a_search_skips_font_files_too_large_to_add() {
     s.execute("text.findFontFiles", &json!({"folder": root, "fonts": [{"family": "Sizeme Sans 3"}, {"family": "No Such Sans"}]})).unwrap();
     let r = finished(&mut s);
     assert_eq!(r["fonts"][0]["files"], json!([small]), "{r}");
+}
+
+/// The folder `in/pick` with a font file, the folder `out` with another of the same name, and the
+/// step that puts a link to `out` in the place of `in/pick`; with the read root `in`.
+#[cfg(unix)]
+fn swappable(root: &Path) -> (PathBuf, Arc<crate::file_access::AutomationRoots>, impl FnOnce() + 'static) {
+    let (inside, pick, outside) = (root.join("in"), root.join("in/pick"), root.join("out"));
+    for (dir, family) in [(&pick, "Inside Sans 3"), (&outside, "Outside Sans3")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("Font.otf"), vectorcraft_testkit::fonts::renamed(family)).unwrap();
+    }
+    let roots = crate::file_access::AutomationRoots::new(&[&inside], &[]).unwrap().unwrap();
+    let file = pick.join("Font.otf");
+    let swap = move || {
+        std::fs::rename(&pick, inside.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &pick).unwrap();
+    };
+    (file, roots, swap)
+}
+
+/// A folder swapped for a link to one outside the read roots after a file's path was checked: the
+/// file the link leads to is skipped, not copied.
+#[cfg(unix)]
+#[test]
+fn a_file_outside_the_read_roots_is_not_copied_when_its_folder_becomes_a_link() {
+    let (_dir, root) = folder("swap-copy");
+    let (file, roots, swap) = swappable(&root);
+    let dest = root.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    crate::cmd::openfont::tests::before_next_open(swap);
+    let r = crate::file_access::confine(Some(&roots), || copy_into(std::slice::from_ref(&file), &dest));
+    assert_eq!(r.skipped, [(file, crate::cmd::openfont::OUTSIDE.to_string())]);
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+}
+
+/// The same swap during a search: a walker thread, which has no scope of its own, reads the file in
+/// the scope the search was started in, and doesn't look at the one outside.
+#[cfg(unix)]
+#[test]
+fn a_file_outside_the_read_roots_is_not_searched_when_its_folder_becomes_a_link() {
+    let (_dir, root) = folder("swap-search");
+    let (file, roots, swap) = swappable(&root);
+    let wanted = ["Inside Sans 3", "Outside Sans3"].map(|family| vectorcraft_text::WantedFont {
+        family: family.into(),
+        style: "Regular".into(),
+        installed: None,
+    });
+    let files = crate::file_access::confine(Some(&roots), || fontfiles::FontFiles::new(&wanted));
+    assert_eq!(files.items(&file), [0]);
+    crate::cmd::openfont::tests::before_next_open(swap);
+    assert!(files.items(&file).is_empty());
+}
+
+/// A link or a named pipe put in a font file's place after its path was checked is skipped, and
+/// the pipe, which nothing writes to, doesn't hold the copy up.
+#[cfg(unix)]
+#[test]
+fn a_link_or_a_pipe_in_a_font_files_place_is_not_copied() {
+    let (_dir, root) = folder("swap-file");
+    let (src, dest) = (root.join("src"), root.join("dest"));
+    for dir in [&src, &dest] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let other = root.join("Other.otf");
+    std::fs::write(&other, b"another file").unwrap();
+    for pipe in [false, true] {
+        let file = src.join("Font.otf");
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, b"a font file").unwrap();
+        let (path, other) = (file.clone(), other.clone());
+        crate::cmd::openfont::tests::before_next_open(move || {
+            std::fs::remove_file(&path).unwrap();
+            if pipe {
+                assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+            } else {
+                std::os::unix::fs::symlink(&other, &path).unwrap();
+            }
+        });
+        assert_eq!(copy_into(std::slice::from_ref(&file), &dest).skipped, [(file, fontfiles::NOT_A_FILE.to_string())]);
+    }
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
 }
 
 /// A suitcase font: a file without an extension or with `.suit`, empty but for the fonts in its

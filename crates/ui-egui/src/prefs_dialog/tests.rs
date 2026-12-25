@@ -183,13 +183,10 @@ fn apply_refreshes_untouched_rows_from_current_preferences() {
 /// One row per kind is saved by OK: the model's value conversion reaches `prefs.set` for each.
 #[test]
 fn ok_saves_every_row_kind() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The hyphenation exceptions are the whole process's: other tests lay out type through them.
+    if !crate::testing::in_own_process("prefs_dialog::tests::ok_saves_every_row_kind") {
+        return;
     }
-    let _clear = Clear;
     let rows = [
         ("marqueeSelection", json!("directional")),
         ("typedLists", json!(false)),
@@ -298,6 +295,94 @@ fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
     assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
 }
 
+#[test]
+fn interface_contrast_updates_focus_tokens_and_round_trips_through_preferences() {
+    use craft::theme::{ColorToken, Contrast, contrast_ratio, non_text_contrast_min};
+    use craft::ui::runtime::env::Env;
+
+    let mut a = app();
+    a.ui.engine_prefs = json!({"uiBrightness": "mediumDark", "uiColorScheme": "modern", "uiAccent": "blue", "canvasColor": "darkGray"});
+    restore(&mut a);
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let chrome = |a: &mut VectorcraftApp| {
+        let mut seen = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            focused: true,
+            ..Default::default()
+        };
+        crate::testing::part_frame(a, &ctx, raw, |a, ui| {
+            a.tick(ui.ctx());
+            a.ui(ui);
+            let env = Env::of(ui);
+            let tokens = env.tokens.tokens();
+            let ratio = contrast_ratio(tokens.color(ColorToken::LineFocus), tokens.color(ColorToken::SurfacePanel));
+            seen = Some((env.tokens.key(), ratio));
+        });
+        seen.expect("the app frame's tokens")
+    };
+    let standard = chrome(&mut a);
+    let appearance = crate::theme::root_theme(&a.session.prefs);
+
+    open(&mut a, Some("User Interface"));
+    assert_eq!(field(&a, "uiContrast"), json!("standard"));
+    assert!(row_state(&mut a, "uiContrast").expect("visible Contrast control").0);
+    set_field(&mut a, "uiContrast", json!("high")).unwrap();
+    assert_eq!(field(&a, "uiContrast"), json!("high"));
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_contrast, "high");
+    let (high_key, focus_ratio) = chrome(&mut a);
+    assert_ne!(high_key, standard.0);
+    assert!(focus_ratio >= non_text_contrast_min(Contrast::High), "focus on the panel: {focus_ratio}:1");
+    assert_eq!(crate::theme::root_theme(&a.session.prefs), appearance);
+    assert_eq!(a.session.prefs.canvas_color, "darkGray");
+
+    snapshot(&mut a);
+    let mut reopened = app();
+    reopened.ui.engine_prefs = a.ui.engine_prefs.clone();
+    restore(&mut reopened);
+    open(&mut reopened, Some("User Interface"));
+    assert_eq!(field(&reopened, "uiContrast"), json!("high"));
+    assert_eq!(crate::theme::root_theme(&reopened.session.prefs), appearance);
+
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiContrast", json!("standard")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_contrast, "standard");
+    assert_eq!(chrome(&mut a), standard);
+}
+
+#[test]
+fn high_interface_contrast_keeps_the_paper_and_artboard_export() {
+    let _proof = crate::testing::DefaultProofView::new();
+    let mut a = app();
+    a.run("file.new", json!({"width": 80, "height": 40})).unwrap();
+    a.run("document.setup", json!({"gridColors": ["#cc6633", "#ffffff"], "simulatePaper": true})).unwrap();
+    for (x, color) in [(8, "#f04050"), (48, "#3060e0")] {
+        let node = a.run("shape.rectangle", json!({"x": x, "y": 8, "width": 24, "height": 24})).unwrap();
+        a.run("paint.setFill", json!({"ids": [node["id"]], "color": color})).unwrap();
+    }
+    let export = |a: &mut VectorcraftApp| {
+        let png = a.run("document.export", json!({"format": "png", "useArtboards": true})).unwrap();
+        let bytes = vectorcraft_format::base64_decode(png["dataBase64"].as_str().unwrap()).unwrap();
+        image::load_from_memory(&bytes).unwrap().to_rgba8()
+    };
+    let paper = a.session.active().unwrap().doc.setup.paper();
+    let before = export(&mut a);
+    assert_eq!(before.dimensions(), (80, 40));
+    assert_ne!(before.get_pixel(20, 20), before.get_pixel(60, 20));
+    assert_ne!(before.get_pixel(20, 20), before.get_pixel(2, 2));
+    assert_ne!(before.get_pixel(60, 20), before.get_pixel(2, 2));
+
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiContrast", json!("high")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_contrast, "high");
+    assert!(a.session.active().unwrap().doc.setup.simulate_paper);
+    assert_eq!(a.session.active().unwrap().doc.setup.paper(), paper);
+    assert_eq!(export(&mut a), before);
+}
+
 /// A Render Threads change made after the preferences were applied restarts the canvas renderer at
 /// the next push.
 #[test]
@@ -314,6 +399,306 @@ fn a_render_threads_change_restarts_the_renderer_at_the_next_push() {
     let restarted = !app.canvas.worker_started;
     app.run("prefs.set", json!({"key": "renderThreads", "value": -1})).unwrap();
     assert!(restarted, "the canvas renderer kept its old thread count");
+}
+
+/// The built row of `key` on any page.
+fn built_row<R>(a: &mut VectorcraftApp, key: &str, f: impl FnOnce(&craft::ui::patterns::preferences::RowSpec<'_>) -> R) -> R {
+    with_pages(a, |pages| {
+        let row = pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.key == key);
+        f(row.unwrap_or_else(|| panic!("no row `{key}`")))
+    })
+}
+
+/// Sets the row `key` to `value` as its control does.
+fn set_in_window(a: &mut VectorcraftApp, key: &str, value: craft::ui::patterns::preferences::PrefValue) {
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut *a, w: &mut w }.set(key, value);
+    a.prefs = Some(w);
+}
+
+/// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
+/// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
+/// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.
+#[test]
+fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
+    use craft::ui::patterns::preferences::RowKind;
+    use craft::ui::runtime::env::UnitKind;
+    use vectorcraft_engine::cmd::prefscmds::PrefKind;
+    let listed: Vec<&str> = controls::numbers().collect();
+    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.key != "uiScaling") {
+        assert!(listed.contains(&s.key), "`{}` has its decimals", s.key);
+    }
+    let mut a = app();
+    a.run("prefs.set", json!({"values": {"selectionTolerance": 3.13579, "snapToPointTolerance": 2.74681, "keyHoldDelay": 0.333}})).unwrap();
+    let saved = a.session.prefs.to_json();
+    open(&mut a, Some("General"));
+    let delay = built_row(&mut a, "keyHoldDelay", |r| match &r.kind {
+        RowKind::Float { decimals, unit, .. } => (*decimals, *unit, r.step),
+        _ => panic!("Hold Shortcut Delay is a number field"),
+    });
+    assert_eq!(delay, (2, Some(UnitKind::Seconds), Some(0.05)));
+    let interval = built_row(&mut a, "autosaveInterval", |r| match &r.kind {
+        RowKind::Int { unit, .. } => *unit,
+        _ => panic!("Save Every is an integer field"),
+    });
+    assert_eq!(interval, Some(UnitKind::Minutes));
+    set_field(&mut a, "__category", json!("Selection & Anchor Display")).unwrap();
+
+    let mut p = crate::tests::panel_harness::Panel::new(a, show);
+    // The digits each field shows, whatever decimal mark the locale writes.
+    let digits = |p: &crate::tests::panel_harness::Panel, name: &str| -> String {
+        p.value(name).unwrap_or_default().trim_end_matches(" px").chars().filter(char::is_ascii_digit).collect()
+    };
+    assert_eq!(digits(&p, "Tolerance"), "31");
+    assert_eq!(digits(&p, "Snap to Point"), "27");
+    p.click("Tolerance");
+    p.key(egui::Key::Tab, egui::Modifiers::NONE);
+    p.key(egui::Key::Tab, egui::Modifiers::NONE);
+    p.frame();
+    let mut a = p.app();
+    apply(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json(), saved, "focus alone changes no value");
+
+    set_field(&mut a, "keyHoldDelay", json!(0.25)).unwrap();
+    set_field(&mut a, "selectionTolerance", json!(42.0)).unwrap();
+    assert!(confirm(&mut a).is_err());
+    assert!(is_open(&a));
+    assert_eq!(a.session.prefs.to_json(), saved, "a refused value leaves the other edit unapplied");
+    assert!(a.run("prefs.set", json!({"values": {"keyHoldDelay": 0.25, "selectionTolerance": 42.0}})).is_err());
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyHoldDelay": 0.25, "selectionTolerance": 42.0}});
+    assert!(a.run("prefs.import", json!({"data": file.to_string()})).is_err());
+    assert_eq!(a.session.prefs.to_json(), saved);
+}
+
+/// Render Threads, Automatic Render Threads and the field under it, as the window builds them.
+fn threads_rows(a: &mut VectorcraftApp) -> (bool, bool, i64) {
+    use craft::ui::patterns::preferences::RowKind;
+    let auto = built_row(a, controls::AUTO_THREADS_KEY, |r| match r.kind {
+        RowKind::Bool(on) => on,
+        _ => panic!("Automatic Render Threads is a check box"),
+    });
+    let (enabled, value) = built_row(a, "renderThreads", |r| match r.kind {
+        RowKind::Int { value, ref range, .. } => {
+            let max = if auto { controls::MAX_THREADS.max(value) } else { controls::MAX_THREADS };
+            assert_eq!(range, &(0..=max));
+            (r.enabled, value)
+        }
+        _ => panic!("Render Threads is an integer field"),
+    });
+    (auto, enabled, value)
+}
+
+/// Performance › Automatic Render Threads is on for -1 and dims the field, which shows the count it gives; off, the
+/// field edits 0 to 64. Saved -1, 0 and 64 open and apply untouched as they were; turning the box off gives the field
+/// that count and on again -1; a value out of range is refused on every path.
+#[test]
+fn automatic_render_threads_is_a_box_over_the_threads_field() {
+    use craft::ui::patterns::preferences::PrefValue;
+    assert_eq!(spec("renderThreads").map(|s| s.label), Some("Render Threads"));
+    for saved in [-1, 0, 64, 96] {
+        let mut a = app();
+        // Set in the session only: `prefs.set` would change the renderers' count for the whole process.
+        a.session.prefs.render_threads = saved;
+        let before = a.session.prefs.to_json();
+        open(&mut a, Some("Performance"));
+        let shown = if saved < 0 { i64::from(vectorcraft_render::automatic_default_threads()) } else { i64::from(saved) };
+        assert_eq!(threads_rows(&mut a), (saved < 0, saved >= 0, shown), "{saved}");
+        apply(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json(), before, "{saved}: Apply without an edit keeps it");
+        assert!(!a.prefs_changed, "{saved}: nothing to save");
+        cancel(&mut a);
+    }
+    let mut a = app();
+    let before = a.session.prefs.to_json();
+    open(&mut a, Some("Performance"));
+    let in_use = i64::from(vectorcraft_render::automatic_default_threads());
+    let cached = controls::MAX_THREADS + 1;
+    a.prefs.as_mut().unwrap().automatic_threads = cached;
+    assert_eq!(threads_rows(&mut a), (true, false, cached));
+    let manual = in_use.min(controls::MAX_THREADS);
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    assert!(same(&field(&a, "renderThreads"), &json!(manual)));
+    assert_eq!(threads_rows(&mut a), (false, true, manual));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+    // A count the dimmed field commits in the pass that turned the box on leaves the box on.
+    set_in_window(&mut a, "renderThreads", PrefValue::Int(8));
+    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+    apply(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json(), before, "Apply after toggling Automatic off and back on keeps the preferences");
+    assert!(!a.prefs_changed, "nothing to save after toggling Automatic off and back on");
+    // `ui.dialog.set` sets a count, written as a whole number or not.
+    set_field(&mut a, "renderThreads", json!(8.0)).unwrap();
+    assert_eq!(threads_rows(&mut a), (false, true, 8));
+    reset_section(&mut a, "Performance");
+    assert_eq!(threads_rows(&mut a), (true, false, in_use), "Reset Section turns Automatic back on");
+
+    set_field(&mut a, "renderThreads", json!(65)).unwrap();
+    assert!(confirm(&mut a).is_err());
+    assert_eq!(a.session.prefs.render_threads, -1);
+    assert!(a.run("prefs.set", json!({"key": "renderThreads", "value": -2})).is_err());
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"renderThreads": 65}});
+    assert!(a.run("prefs.import", json!({"data": file.to_string()})).is_err());
+    assert_eq!(a.session.prefs.render_threads, -1);
+}
+
+/// Turning Automatic Render Threads off and on again leaves a count a command set while the window is open.
+#[test]
+fn automatic_render_threads_round_trip_preserves_a_command_change() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("Performance"));
+    // The automatic count as an explicit value: the process-wide count other tests read stays the same.
+    let threads = vectorcraft_render::default_threads().min(64);
+    a.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
+    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
+    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
+
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
+}
+
+/// Turning Automatic Render Threads off and on again leaves a count a command set after it was turned off.
+#[test]
+fn automatic_render_threads_round_trip_keeps_a_command_change_made_after_turning_it_off() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    // `command.batch` runs with a document open.
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    open(&mut a, Some("Performance"));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+
+    // One batch: the window reads the reset after the count is set, so it reads 8.
+    let batch = a.run(
+        "command.batch",
+        json!({"commands": [
+            {"command": "prefs.reset", "params": {"category": "Performance"}},
+            {"command": "prefs.set", "params": {"key": "renderThreads", "value": 8}},
+        ]}),
+    );
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let edited = a.prefs.as_ref().map(|w| w.edited("renderThreads"));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    batch.unwrap();
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, 8);
+    assert_eq!(edited, Some(false));
+}
+
+/// Turning Automatic Render Threads off and on again after Reset Section still writes the reset on Apply.
+#[test]
+fn automatic_render_threads_round_trip_preserves_a_section_reset() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("Performance"));
+    let threads = vectorcraft_render::default_threads().min(64);
+    a.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
+    reset_section(&mut a, "Performance");
+
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
+    let applied = apply(&mut a);
+    vectorcraft_render::set_default_threads(None);
+
+    applied.unwrap();
+    assert_eq!(a.session.prefs.render_threads, -1);
+}
+
+/// The short choices listed for segments show as segments while their labels fit beside each other, a wide character
+/// counting twice; the others stay drop-downs.
+#[test]
+fn short_choices_show_as_segments_where_their_labels_fit() {
+    use craft::ui::patterns::preferences::RowKind;
+    let mut a = app();
+    open(&mut a, None);
+    for key in controls::segmented_keys() {
+        assert_eq!(built_row(&mut a, key, |r| (matches!(r.kind, RowKind::Choice { .. }), r.pills)), (true, Some(true)), "{key}");
+    }
+    for key in ["pasteTextFormatting", "uiBrightness", "updateLinks"] {
+        assert_eq!(built_row(&mut a, key, |r| r.pills), None, "{key}");
+    }
+    assert!(controls::segmented("uiColorScheme", ["Modern", "Classic"]));
+    assert!(!controls::segmented("uiColorScheme", ["Modernes Farbschema", "Klassisch"]), "too wide");
+    assert!(controls::segmented("fontPreviewSize", ["小", "中", "大"]));
+    assert!(!controls::segmented("fontPreviewSize", ["小さいサイズ", "中くらい", "大きい"]), "a wide character counts twice");
+    assert!(!controls::segmented("uiBrightness", ["Dark", "Light"]), "not listed");
+}
+
+/// Accent Color shows each accent's swatch in the color panels at the window's Brightness draw.
+#[test]
+fn accent_color_shows_each_accents_swatch() {
+    use craft::ui::patterns::preferences::RowKind;
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    for (brightness, dark) in [("light", false), ("dark", true)] {
+        set_field(&mut a, "uiBrightness", json!(brightness)).unwrap();
+        let colors = built_row(&mut a, "uiAccent", |r| match &r.kind {
+            RowKind::Choice { colors, options, .. } => {
+                let ids: Vec<&str> = options.iter().filter_map(|o| o.value().copied()).collect();
+                assert_eq!(colors.iter().map(|c| c.0).collect::<Vec<_>>(), ids, "a swatch per option");
+                colors.iter().map(|(id, color)| (id.to_string(), *color)).collect::<Vec<_>>()
+            }
+            _ => panic!("Accent Color is a choice"),
+        });
+        let want: Vec<_> = controls::accent_colors(dark).into_iter().map(|(id, color)| (id.to_string(), color)).collect();
+        assert_eq!(colors, want, "{brightness}");
+    }
+    assert_ne!(controls::accent_colors(true), controls::accent_colors(false));
+}
+
+/// Labels are in title case, and a label that names a modifier key names Command or Option on a Mac and Ctrl or Alt
+/// elsewhere.
+/// Hyphenation › Exceptions says how to list the words.
+#[test]
+fn labels_are_title_case_and_name_the_platforms_modifier_key() {
+    const SMALL: [&str; 14] = ["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
+    let keys = [
+        "ctrlClickSelectsBehind",
+        "keepDrawingToolDuringSelectionHold",
+        "ctrlWheelScrollsSideways",
+        "cmdDragScalesHandles",
+        "cmdRulerDragArtboardGuides",
+    ];
+    let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
+    labels.push(controls::AUTO_THREADS_LABEL);
+    for mac in [true, false] {
+        for key in keys {
+            let label = controls::modifier_label(key, mac).expect("a label");
+            assert_eq!((label.contains("Command"), label.contains("Ctrl"), label.contains("Cmd")), (mac, !mac, false), "{label}");
+            labels.push(label);
+        }
+        let label = controls::modifier_label("altDragKeepsCopy", mac).expect("a label");
+        assert_eq!((label.contains("Option"), label.contains("Alt")), (mac, !mac), "{label}");
+        labels.push(label);
+    }
+    let bad: Vec<&str> = labels
+        .iter()
+        .copied()
+        .filter(|label| {
+            // "Plug-ins" is spelled as the Plug-ins & Scratch Disks page names it.
+            label.replace("Plug-ins", "Plugins").split([' ', '-']).enumerate().any(|(i, word)| {
+                let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+                word.starts_with(char::is_lowercase) && (i == 0 || !SMALL.contains(&word))
+            })
+        })
+        .collect();
+    assert!(bad.is_empty(), "not in title case: {bad:?}");
+
+    let mut a = app();
+    open(&mut a, None);
+    let mac = crate::keymap::platform().is_mac();
+    for key in keys.into_iter().chain(["altDragKeepsCopy"]) {
+        assert_eq!(built_row(&mut a, key, |r| r.label.to_string()), controls::modifier_label(key, mac).unwrap_or_default(), "{key}");
+    }
+    let help = built_row(&mut a, "hyphenationExceptions", |r| r.help.map(str::to_string)).unwrap_or_default();
+    assert!(help.starts_with("Separate the words with commas."), "{help}");
 }
 
 #[test]
@@ -920,6 +1305,26 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
     }
 }
 
+/// Show App Icon Instead of Artwork in File Explorer is a row of File Handling on Windows only. Elsewhere prefs.set
+/// stores it and OK in Preferences keeps it, and Reset Section of the page turns it off everywhere.
+#[test]
+fn the_file_explorer_icon_setting_shows_on_windows_only() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "explorerAppIcon", "value": true})).unwrap();
+    open(&mut a, Some("File Handling"));
+    assert_eq!(row_state(&mut a, "explorerAppIcon").is_some(), cfg!(windows));
+    assert!(row_state(&mut a, "useCompression").is_some(), "the page's other rows show everywhere");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.explorer_app_icon, "OK keeps it");
+
+    open(&mut a, Some("File Handling"));
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut a, w: &mut w }.reset_page("File Handling");
+    a.prefs = Some(w);
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.explorer_app_icon, "Reset Section turns it off");
+}
+
 /// Preferences does not show the scratch disk and legacy vector clipboard settings, which nothing reads, nor the
 /// Scratch Disks section. Their values stay stored: prefs.set and prefs.get, OK, Reset Section of their pages and the
 /// saved UI state keep all four, prefs.export with prefs.import keeps the legacy clipboard ones, and prefs.import
@@ -1016,7 +1421,9 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
     let switches = [
         ("holdShortcuts", "keyHoldDelay", json!(true), json!(false)),
         ("fontPreview", "fontSamplesOnWhite", json!(true), json!(false)),
+        ("showEastAsianOptions", "warichuPreview", json!(true), json!(false)),
         ("showToolTips", "showToolCards", json!(true), json!(false)),
+        ("saveToFileAutomatically", "saveToFileInterval", json!(true), json!(false)),
     ];
     for (master, dependent, on, off) in switches {
         for (value, enabled) in [(on, true), (off, false)] {
@@ -1050,6 +1457,50 @@ fn regular_width_tab_titles_row_requires_the_condensed_face() {
         assert_eq!(field(&a, key), json!(value), "the draft starts with the saved preference");
         assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), has_face.then_some(true), "saved value: {value}");
     }
+}
+
+/// A window without inversion support lets users turn Invert Colors Under Selected Text off.
+#[test]
+fn the_inverted_text_selection_row_needs_a_window_that_can_invert() {
+    let mut a = app();
+    let key = "invertTextSelection";
+    open(&mut a, Some("Type"));
+    let enabled = |a: &mut VectorcraftApp| row_state(a, key).map(|(enabled, _)| enabled);
+    assert_eq!(enabled(&mut a), Some(false));
+    for value in [json!(true), json!("true")] {
+        let reply = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": key, "value": value, "action": "confirm"}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], "This window cannot invert the colors under selected text.");
+        assert_eq!(field(&a, key), json!(false));
+        assert!(!a.session.prefs.invert_text_selection);
+    }
+    cancel(&mut a);
+
+    a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+    open(&mut a, Some("Type"));
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    assert_eq!(field(&a, key), json!(true));
+    assert_eq!(enabled(&mut a), Some(true));
+    let help = row_state(&mut a, key).and_then(|(_, help)| help).unwrap_or_default();
+    assert!(help.starts_with("This window cannot invert the colors under selected text.\n"), "{help}");
+    set_field(&mut a, key, json!("false")).unwrap();
+    assert_eq!(enabled(&mut a), Some(false));
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    a.services.invert_triangles = Some(std::sync::Arc::new(|_, _| egui::Shape::Noop));
+    assert_eq!(enabled(&mut a), Some(true));
+    set_field(&mut a, key, json!(true)).unwrap();
+    assert_eq!(field(&a, key), json!(true));
+
+    let services = Services { invert_triangles: Some(std::sync::Arc::new(|_, _| egui::Shape::Noop)), ..Services::default() };
+    let mut a = VectorcraftApp::new(Session::new(), services);
+    let reply = a.session.execute("prefs.set", &json!({"key": key, "value": true})).unwrap();
+    assert!(reply["warnings"].is_null(), "{reply}");
 }
 
 #[test]
@@ -1140,6 +1591,84 @@ fn every_category_renders_fields() {
     for c in PREF_CATEGORIES {
         assert!(PREF_SPECS.iter().any(|s| s.category == *c));
     }
+}
+
+/// Another page opens at the top: after General is scrolled down, a click on Selection & Anchor Display shows that page
+/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "guides & grid"
+/// typed while General is scrolled down shows that page unscrolled, and clearing the search after that page was
+/// scrolled shows General unscrolled. Each check compares a reference row's position with where that row sits before
+/// anything is scrolled.
+#[test]
+fn another_page_opens_scrolled_to_the_top() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 600.0));
+    panel.frame();
+    panel.frame();
+    let scroll_down = |panel: &mut crate::tests::panel_harness::Panel, first: &str| {
+        let row = panel.rect(first);
+        let over = egui::pos2(row.left() + 4.0, row.center().y);
+        for _ in 0..40 {
+            panel.scroll_at(over, -400.0);
+            if !panel.in_view(first) {
+                break;
+            }
+        }
+        assert!(!panel.in_view(first), "the wheel scrolls the page away from {first}");
+    };
+
+    // Typing alone, without the Enter that `Panel::type_into` adds.
+    let search = |panel: &mut crate::tests::panel_harness::Panel, text: &str| {
+        panel.click("Search settings");
+        panel.type_text(text);
+        panel.frame();
+    };
+
+    // Where each page's reference row sits before anything is scrolled.
+    let at_top = |panel: &crate::tests::panel_harness::Panel, row: &str, unscrolled: f32| (panel.rect(row).top() - unscrolled).abs() < 0.5;
+    assert!(panel.in_view("Keyboard Increment"), "General opens unscrolled");
+    let increment_top = panel.rect("Keyboard Increment").top();
+    panel.click("Selection & Anchor Display");
+    let tolerance_top = panel.rect("Tolerance").top();
+    search(&mut panel, "guides & grid");
+    assert!(panel.in_view("Snap to Grid"), "the search opens Guides & Grid");
+    let snap_top = panel.rect("Snap to Grid").top();
+    set_field(&mut panel.app(), "__search", json!("")).unwrap();
+    panel.frame();
+    panel.click("General");
+    assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown again before any scroll");
+
+    let increment = field(&panel.app(), "keyboardIncrement");
+    scroll_down(&mut panel, "Keyboard Increment");
+    assert_eq!(field(&panel.app(), "keyboardIncrement"), increment, "the wheel scrolled the page, not a field");
+    panel.click("Selection & Anchor Display");
+    assert_eq!(page(&panel.app()), Some("Selection & Anchor Display"));
+    assert!(panel.in_view("Tolerance"), "the picked page opens unscrolled");
+    assert!(at_top(&panel, "Tolerance", tolerance_top), "the picked page opens with no scroll");
+
+    // `ui.dialog.set` of the page, as a script or agent changes it.
+    scroll_down(&mut panel, "Tolerance");
+    let r = crate::testing::control_reply(&mut panel.app(), "ui.dialog.set", json!({"field": "__category", "value": "General"}));
+    assert_eq!(r["ok"], true, "{r}");
+    panel.frame();
+    assert_eq!(page(&panel.app()), Some("General"));
+    assert!(panel.in_view("Keyboard Increment"), "General shown again opens unscrolled");
+    assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown again opens with no scroll");
+
+    // A search that matches the title of Guides & Grid shows that page unscrolled.
+    scroll_down(&mut panel, "Keyboard Increment");
+    search(&mut panel, "guides & grid");
+    assert_eq!(field(&panel.app(), "__search"), json!("guides & grid"));
+    assert!(panel.in_view("Snap to Grid"), "the search shows Guides & Grid");
+    assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows Guides & Grid with no scroll");
+
+    // Clearing the search after that page was scrolled shows General unscrolled.
+    scroll_down(&mut panel, "Snap to Grid");
+    set_field(&mut panel.app(), "__search", json!("")).unwrap();
+    panel.frame();
+    assert_eq!(page(&panel.app()), Some("General"), "the search keeps the selected page");
+    assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown after the search opens with no scroll");
 }
 
 /// A new, empty folder of its own for test `name`.
@@ -1400,8 +1929,8 @@ fn ok_refuses_a_typed_folder_outside_the_automation_roots_before_looking_at_it()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Over the categories from General to Devices plus Type, every setting has exactly one non-empty
-/// sentence, and no key is listed twice.
+/// Over the categories from General to Devices plus Type, every setting with a row has exactly one non-empty
+/// sentence, one without a row has none, and no key is listed twice.
 #[test]
 fn every_setting_from_general_to_devices_has_one_description() {
     let mut bad = vec![];
@@ -1422,9 +1951,10 @@ fn every_setting_from_general_to_devices_has_one_description() {
         "Devices",
     ];
     for s in PREF_SPECS.iter().filter(|s| categories.contains(&s.category)) {
-        match descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count() {
-            1 => {}
-            n => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
+        match (descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count(), s.control.place()) {
+            (1, None) | (0, Some(_)) => {}
+            (n, Some(place)) => bad.push(format!("`{}` has {n} sentences for a row it does not have; its control is: {place}", s.key)),
+            (n, None) => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
         }
         if descriptions::description(s.key).is_some_and(|d| d.trim().is_empty()) {
             bad.push(format!("`{}` has an empty sentence", s.key));
@@ -1591,6 +2121,20 @@ fn script_file_access_draws_only_the_rows_in_view() {
     let revokes = painted("Revoke");
     assert!(revokes > 0 && revokes < 200, "{revokes} Revoke buttons drawn");
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// Save Files Opened by the Host Page Back Under Their Name shows where a hosting page can hand
+/// files over (the web), and nowhere else.
+#[test]
+fn the_host_save_in_place_row_shows_only_where_a_page_hands_files_over() {
+    let mut desktop = app();
+    open(&mut desktop, Some("File Handling"));
+    assert_eq!(row_state(&mut desktop, "hostSaveInPlace"), None);
+    let services = Services { page_inbox: Some(Default::default()), ..Default::default() };
+    let mut hosted = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    open(&mut hosted, Some("File Handling"));
+    assert_eq!(row_state(&mut hosted, "hostSaveInPlace").map(|r| r.0), Some(true));
+    assert_eq!(field(&hosted, "hostSaveInPlace"), json!(false), "off by default");
 }
 
 /// Revoke on a row whose grants were removed elsewhere removes nothing and says so; with no kept
@@ -2090,6 +2634,7 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("selectSameTintPercent", "General", "Selection & Anchor Display"),
     ("moveLockedWithArtboard", "Selection & Anchor Display", "General"),
     ("forceSnapToGrid", "Smart Guides", "Guides & Grid"),
+    ("preferSnapTargetsOverGrid", "Smart Guides", "Guides & Grid"),
     ("linuxDisplayServer", "Performance", "User Interface"),
     ("monitorProfileDisplay", "Performance", "User Interface"),
     ("smoothBitmaps", "File Handling", "User Interface"),
@@ -2117,7 +2662,8 @@ fn reset_section(a: &mut VectorcraftApp, page: &str) {
 /// A built group: its title and its rows' keys.
 type Group = (Option<String>, Vec<String>);
 
-/// Every preference, UI-only row and window row has exactly one place; the pages are the categories, in order; a
+/// Every preference with a row, UI-only row and window row has exactly one place, and a preference that another control
+/// or a gesture changes ([`PrefSpec::control`]) has none; the pages are the categories, in order; a
 /// page's sections are built in order with their titles, and only a page's first section may be untitled.
 #[test]
 fn every_setting_has_one_place_under_a_titled_section() {
@@ -2129,9 +2675,12 @@ fn every_setting_has_one_place_under_a_titled_section() {
         *count.entry(key).or_default() += 1;
     }
     let mut bad: Vec<String> = count.iter().filter(|(_, n)| **n > 1).map(|(k, n)| format!("`{k}` is placed {n} times")).collect();
+    let placed_elsewhere = PREF_SPECS.iter().filter_map(|s| Some((s.key, s.control.place()?))).filter(|(k, _)| count.contains_key(k));
+    bad.extend(placed_elsewhere.map(|(k, place)| format!("`{k}` has a row, but its control is: {place}")));
     bad.extend(
         PREF_SPECS
             .iter()
+            .filter(|s| s.control.place().is_none())
             .map(|s| s.key)
             .chain(UI_FIELDS.iter().map(|f| f.0))
             .filter(|k| !count.contains_key(k))
@@ -2294,12 +2843,19 @@ fn search_finds_settings_by_section_title_and_other_words() {
     assert!(!mouse.iter().any(|(_, k)| k == "keyboardIncrement"), "{mouse:?}");
     for (query, page, key) in [
         ("autosave", "File Handling", "autosaveInterval"),
+        ("double click", "General", "doubleClickToIsolate"),
         ("undo", "Performance", "historyStates"),
         ("Panels and Tools", "User Interface", "__taskBar"),
         ("Artboards", "General", "moveLockedWithArtboard"),
+        ("Artboards", "General", "artboardsPanelSelectsTool"),
     ] {
         let hits = found(&mut a, query);
         assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");
+    }
+    for query in ["worker threads", controls::AUTO_THREADS_KEY] {
+        let hits = found(&mut a, query);
+        let performance: Vec<&str> = hits.iter().filter(|(page, _)| page == "Performance").map(|(_, key)| key.as_str()).collect();
+        assert_eq!(performance, [controls::AUTO_THREADS_KEY, "renderThreads"], "{query}");
     }
     let task_bar = found(&mut a, "Enable Contextual Task Bar");
     let pages: Vec<&str> = task_bar.iter().filter(|(_, k)| k == "__taskBar").map(|(p, _)| p.as_str()).collect();
@@ -2310,6 +2866,367 @@ fn search_finds_settings_by_section_title_and_other_words() {
     assert_ne!(grid, "Grid", "German translates Grid");
     let words = model::keywords_in(de, "gridColor", "Color");
     assert!(craft::ui::patterns::preferences::matches(&Matcher::new(&Folder::new("de"), grid), "", words, ""), "{words}");
+}
+
+/// The folder rows drawn with Browse… are found by their translated field label, which their own control draws.
+#[test]
+fn search_finds_folder_picker_rows_by_translated_field_label() {
+    use crate::i18n::{self, Lang};
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::{RowKind, matches};
+
+    let de = Lang::from_code("de").unwrap();
+    let folder = Folder::new("de");
+    let (mut a, _picker) = with_picker("General");
+    let previous = i18n::current();
+    i18n::set_current(de);
+    with_pages(&mut a, |pages| {
+        for (key, _, english) in FOLDER_ROWS {
+            let label = i18n::tr(de, english);
+            let row = pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.key == key).unwrap();
+            assert!(matches!(row.kind, RowKind::Custom), "{key}");
+            assert!(matches(&Matcher::new(&folder, label), "", row.keywords, ""), "{key}: {}", row.keywords);
+        }
+    });
+    i18n::set_current(previous);
+    assert!(
+        FOLDER_ROWS.iter().any(|&(_, _, english)| i18n::has(de, english) && i18n::tr(de, english) != english),
+        "German translates at least one folder label"
+    );
+}
+
+/// One frame of the whole app with `events`, as the hosts run it → its accessibility tree.
+fn app_tree(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::accesskit::TreeUpdate {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput {
+        events,
+        time: Some(ctx.input(|i| i.time) + 0.1),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+        focused: true,
+        ..Default::default()
+    };
+    crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
+}
+
+/// Frames until the layout holds still → the last one's tree.
+fn settled_tree(a: &mut VectorcraftApp) -> egui::accesskit::TreeUpdate {
+    for _ in 0..5 {
+        app_tree(a, vec![]);
+    }
+    app_tree(a, vec![])
+}
+
+/// The shown controls of `tree` with the role `role` whose name contains `name`, each with its node and box.
+fn named(tree: &egui::accesskit::TreeUpdate, name: &str, role: egui::accesskit::Role) -> Vec<(egui::accesskit::NodeId, egui::Rect)> {
+    tree.nodes
+        .iter()
+        .filter(|(_, n)| n.role() == role && n.label().is_some_and(|l| l.contains(name)))
+        .filter_map(|(id, n)| n.bounds().map(|b| (*id, b)))
+        .map(|(id, b)| (id, egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))))
+        // A control scrolled out of the page has an empty box.
+        .filter(|(_, r)| r.area() > 0.0)
+        .collect()
+}
+
+/// A screen reader's `action` on the control `node`, in one frame of the whole app.
+fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::accesskit::Action) {
+    use egui::accesskit::{ActionRequest, TreeId};
+    app_tree(a, vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: None })]);
+}
+
+#[test]
+fn preferences_opens_at_its_compact_size_with_visible_footer() {
+    use egui::accesskit::Role;
+
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let tree = settled_tree(&mut a);
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Preferences"))
+        .and_then(|(_, n)| n.bounds())
+        .expect("Preferences dialog bounds");
+    assert!((780.0..=840.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+    assert!((580.0..=640.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+    for label in ["Previous", "Next", "Apply", "Cancel", "OK"] {
+        let button = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Preferences footer button");
+        assert!(button.x1 > button.x0 && button.y1 > button.y0, "{label}: {button:?}");
+        assert!(
+            button.x0 >= bounds.x0 && button.y0 >= bounds.y0 && button.x1 <= bounds.x1 && button.y1 <= bounds.y1,
+            "{label}: {button:?} in {bounds:?}"
+        );
+    }
+}
+
+#[test]
+fn preferences_footer_steps_through_the_categories() {
+    use egui::accesskit::{Action, Role};
+
+    // The whole-app tree also has an app-bar Next Artboard command. Match the footer's exact label.
+    let footer_step = |app: &mut VectorcraftApp, name: &str| {
+        let tree = settled_tree(app);
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name))
+            .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(buttons.len(), 1, "{name}: {:?}", names(&tree));
+        buttons[0]
+    };
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let next = footer_step(&mut a, "Next");
+    act(&mut a, next, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("Selection & Anchor Display"));
+
+    let previous = footer_step(&mut a, "Previous");
+    act(&mut a, previous, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("General"));
+}
+
+/// The texts one frame of the whole app paints.
+fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput {
+        time: Some(ctx.input(|i| i.time) + 0.1),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+        focused: true,
+        ..Default::default()
+    };
+    let out = crate::testing::app_frame(a, &ctx, raw);
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+    texts
+}
+
+/// Every name in `tree`, for a failure's message.
+fn names(tree: &egui::accesskit::TreeUpdate) -> Vec<String> {
+    tree.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect()
+}
+
+/// The person's click at `at`.
+fn click_at(a: &mut VectorcraftApp, at: egui::Pos2) {
+    app_tree(a, vec![egui::Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        app_tree(a, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+}
+
+/// The one shown control with the role `role` named `name`: its node and the center of its box.
+fn the_control(a: &mut VectorcraftApp, name: &str, role: egui::accesskit::Role) -> (egui::accesskit::NodeId, egui::Pos2) {
+    let tree = settled_tree(a);
+    match named(&tree, name, role)[..] {
+        [(id, rect)] => (id, rect.center()),
+        ref found => panic!("{} shown {name} controls in {:?}", found.len(), names(&tree)),
+    }
+}
+
+/// Searches Preferences for the folder row `key`, which leaves that row alone on the page, → the nodes of its Browse…
+/// button and of its field, labeled `label`.
+fn folder_row(a: &mut VectorcraftApp, key: &str, label: &str) -> (egui::accesskit::NodeId, egui::accesskit::NodeId) {
+    use egui::accesskit::Role;
+    let (_, search) = the_control(a, "Search", Role::TextInput);
+    click_at(a, search);
+    app_tree(a, vec![egui::Event::Text(key.to_string())]);
+    (the_control(a, "Browse…", Role::Button).0, the_control(a, label, Role::TextInput).0)
+}
+
+/// The four folder rows, each with its page and its label.
+const FOLDER_ROWS: [(&str, &str, &str); 4] = [
+    ("fontsFolder", "Type", "Additional Fonts Folder"),
+    ("pluginsFolder", "Plug-ins & Scratch Disks", "Additional Plug-ins Folder"),
+    ("recoveryFolder", "File Handling", "Recovery Folder"),
+    ("templatesFolder", "File Handling", "Templates Folder"),
+];
+
+/// Preferences open on `page` in an app with a scripted file service.
+fn with_picker(page: &str) -> (VectorcraftApp, crate::tests::picks::Picker) {
+    let mut a = app();
+    let picker = crate::tests::picks::scripted(&mut a);
+    a.session.recovery.set_default_folder(Some("/app/Recovery".into()));
+    open(&mut a, Some(page));
+    (a, picker)
+}
+
+/// Every folder row offers Browse… and shows the folder used while it is empty, where the host can pick a folder.
+#[test]
+fn every_folder_row_has_browse_and_names_its_default() {
+    let templates = vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default());
+    for (key, page, label) in FOLDER_ROWS {
+        let (mut a, _picker) = with_picker(page);
+        let custom = with_pages(&mut a, |pages| {
+            pages
+                .iter()
+                .flat_map(|p| &p.groups)
+                .flat_map(|g| &g.rows)
+                .any(|r| r.key == key && matches!(r.kind, craft::ui::patterns::preferences::RowKind::Custom))
+        });
+        assert!(custom, "{key} is drawn as a folder row");
+        folder_row(&mut a, key, label);
+        let hint = match key {
+            "recoveryFolder" => "/app/Recovery".to_string(),
+            "templatesFolder" => templates.clone().unwrap_or_else(|| "None".into()),
+            _ => "None".to_string(),
+        };
+        let shown = painted_texts(&mut a);
+        assert!(shown.contains(&hint), "{key}: the empty field shows {hint:?}, not in {shown:?}");
+    }
+}
+
+/// Browse… writes the picked folder into the draft and OK saves it; Cancel in the picker changes nothing.
+#[test]
+fn browse_picks_a_folder_and_cancel_keeps_the_field() {
+    for (key, page, label) in FOLDER_ROWS {
+        let (mut a, picker) = with_picker(page);
+        let dir = temp_folder(&format!("browse-{key}"));
+        let picked = dir.to_string_lossy().into_owned();
+        let (browse, _) = folder_row(&mut a, key, label);
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        settled_tree(&mut a);
+        let asked = picker.requests().last().map(|r| (r.kind == craft::host::PickKind::Folder, r.purpose.clone()));
+        assert_eq!(asked, Some((true, key.to_string())), "{key}: Browse asks for a folder");
+        picker.cancel();
+        settled_tree(&mut a);
+        assert_eq!(field(&a, key), json!(""), "{key}: a canceled pick keeps the field");
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        picker.answer(&[&picked]);
+        settled_tree(&mut a);
+        assert_eq!(field(&a, key), json!(picked), "{key}: the picked folder is in the field");
+        assert!(a.prefs.as_ref().unwrap().touched.contains(key), "{key}: the pick counts as set in the window");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(picked), "{key}: OK saves it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Picking the folder already shown overrides a later `prefs.set` when OK saves. Canceling the picker keeps the `prefs.set` value.
+#[test]
+fn browsing_for_the_draft_folder_overrides_a_later_prefs_set() {
+    let key = "fontsFolder";
+    let original = temp_folder("browse-draft-fonts");
+    let other = temp_folder("browse-external-fonts");
+    let original_path = original.to_str().unwrap();
+    let other_path = other.to_str().unwrap();
+    for canceled in [true, false] {
+        let mut a = app();
+        let picker = crate::tests::picks::scripted(&mut a);
+        a.run("prefs.set", json!({"key": key, "value": original_path})).unwrap();
+        open(&mut a, Some("Type"));
+        a.run("prefs.set", json!({"key": key, "value": other_path})).unwrap();
+        let (browse, _) = folder_row(&mut a, key, "Additional Fonts Folder");
+        assert_eq!(field(&a, key), json!(original_path));
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        let expected = if canceled {
+            picker.cancel();
+            other_path
+        } else {
+            picker.answer(&[original_path]);
+            original_path
+        };
+        settled_tree(&mut a);
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(expected), "canceled: {canceled}");
+    }
+    let _ = std::fs::remove_dir_all(&original);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A folder typed into the field is in the draft once the field is left, and OK saves it.
+#[test]
+fn a_typed_folder_is_saved() {
+    for (key, page, label) in FOLDER_ROWS {
+        let (mut a, _picker) = with_picker(page);
+        let dir = temp_folder(&format!("typed-{key}"));
+        let typed = dir.to_string_lossy().into_owned();
+        let (_, input) = folder_row(&mut a, key, label);
+        act(&mut a, input, egui::accesskit::Action::Focus);
+        app_tree(&mut a, vec![egui::Event::Text(typed.clone())]);
+        // Tab leaves the field, which commits what was typed (Enter would also press OK).
+        app_tree(
+            &mut a,
+            vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        settled_tree(&mut a);
+        assert!(is_open(&a), "{key}: the window stays open");
+        assert_eq!(field(&a, key), json!(typed), "{key}: the typed folder is in the field");
+        assert!(a.prefs.as_ref().unwrap().touched.contains(key), "{key}: the typed folder counts as set in the window");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(typed), "{key}: OK saves it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A folder row picked away from the saved folder and back to it is not written on OK: nothing changed.
+#[test]
+fn restoring_the_saved_folder_skips_prefs_set() {
+    let mut a = app();
+    let picker = crate::tests::picks::scripted(&mut a);
+    let key = "pluginsFolder";
+    let saved = temp_folder("browse-saved-plugins");
+    let other = temp_folder("browse-other-plugins");
+    let saved_path = saved.to_str().unwrap();
+    let other_path = other.to_str().unwrap();
+    a.run("prefs.set", json!({"key": key, "value": saved_path})).unwrap();
+    open(&mut a, Some("Plug-ins & Scratch Disks"));
+    let (browse, _) = folder_row(&mut a, key, "Additional Plug-ins Folder");
+    for path in [other_path, saved_path] {
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        picker.answer(&[path]);
+        settled_tree(&mut a);
+        assert_eq!(field(&a, key), json!(path));
+    }
+    assert!(a.prefs.as_ref().unwrap().touched.contains(key));
+    a.take_prefs_changed();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json()[key], json!(saved_path));
+    assert!(!a.take_prefs_changed());
+    let _ = std::fs::remove_dir_all(&saved);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A folder picked after Reset Section, from a Browse… clicked before it, is in the field: the person's later choice.
+/// The page's other rows keep their reset values.
+#[test]
+fn a_folder_picked_after_reset_section_is_kept() {
+    let (mut a, picker) = with_picker("File Handling");
+    let dir = temp_folder("browse-after-reset");
+    let picked = dir.to_string_lossy().into_owned();
+    set_field(&mut a, "templatesFolder", json!("/old/templates")).unwrap();
+    set_field(&mut a, "recentFilesCount", json!(3)).unwrap();
+    let (browse, _) = folder_row(&mut a, "templatesFolder", "Templates Folder");
+    act(&mut a, browse, egui::accesskit::Action::Click);
+    assert_eq!(picker.requests().len(), 1, "Browse asks for a folder");
+    {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: &mut a, w: &mut w }.reset_page("File Handling");
+        a.prefs = Some(w);
+    }
+    assert_eq!(field(&a, "templatesFolder"), json!(""), "Reset Section empties the field");
+    picker.answer(&[&picked]);
+    settled_tree(&mut a);
+    assert_eq!(field(&a, "templatesFolder"), json!(picked), "the folder picked afterwards is in the field");
+    assert!(same(&field(&a, "recentFilesCount"), &json!(Prefs::default().recent_files_count)), "the other rows stay reset");
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.templates_folder, picked);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A row that opens an options dialog.
@@ -2477,6 +3394,34 @@ fn automation_reports_both_kinds_of_options_confirmation_refusal() {
     assert!(r["error"].as_str().unwrap().contains("precision must be"), "{r}");
     assert!(a.prefs.as_ref().unwrap().nested.stack().contains(id));
     assert_eq!(a.session.prefs.to_json()["pathfinder"], before);
+}
+
+#[test]
+fn a_refused_preferences_batch_leaves_the_entire_draft_unchanged() {
+    let mut a = app();
+    open(&mut a, None);
+    set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+    let before = fields(&a).unwrap();
+    let reply = crate::testing::control_reply(
+        &mut a,
+        "ui.dialog.set",
+        json!({
+            "dialog": "preferences",
+            "fields": [
+                {"field": "__category", "value": "Smart Guides"},
+                {"field": "__search", "value": "grid"},
+                {"field": "keyboardIncrement", "value": 9},
+                {"field": "keyboardIncrement", "value": "invalid"},
+            ],
+            "action": "confirm"
+        }),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(fields(&a).unwrap(), before);
+    assert!(is_open(&a));
+    let reply = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({"dialog": "preferences"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(a.session.prefs.to_json()["keyboardIncrement"].as_f64(), Some(7.0));
 }
 
 /// `ui.inspect` lists the options dialog, `ui.dialog.set` with `"top"` or its id edits and answers it, and requests

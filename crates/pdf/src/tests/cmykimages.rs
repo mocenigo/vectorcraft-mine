@@ -253,6 +253,41 @@ fn other_cmyk_images_keep_their_ink_amounts() {
     }
 }
 
+/// Images whose inks there isn't enough memory for open in RGB with the warning that their samples
+/// couldn't be read: CMYK, Indexed over CMYK, a DeviceN of process plates, and one spot ink,
+/// Indexed or not. With the memory each needs, they open without it.
+#[test]
+fn images_without_the_memory_for_their_inks_open_in_rgb_with_a_warning() {
+    use crate::import_image::{UNREAD, UNREAD_TINTS};
+    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>";
+    let gold = format!("[/Separation /Gold /DeviceCMYK {tint}]");
+    let plates = "[/DeviceN [/Cyan /Black] /DeviceCMYK 6 0 R]";
+    let transform = stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 3 -1 roll }");
+    // (color space, the samples of two pixels, the bytes of the largest buffer, the warning)
+    let cases = [
+        ("/DeviceCMYK".to_string(), vec![255, 0, 0, 0, 0, 255, 0, 0], 8, UNREAD),
+        ("[/Indexed /DeviceCMYK 1 <00FF000000000080>]".to_string(), vec![1, 0], 8, UNREAD),
+        (plates.to_string(), vec![255, 0, 0, 255], 8, UNREAD),
+        (gold.clone(), vec![255, 0], 2, UNREAD_TINTS),
+        (format!("[/Indexed {gold} 1 <00FF>]"), vec![1, 0], 2, UNREAD_TINTS),
+    ];
+    for (space, data, need, warning) in cases {
+        let image = [(format!("/Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8"), data)];
+        let file = pdf_with_images(&image, std::slice::from_ref(&transform));
+        // Read on this thread, which the room is set for.
+        let read = |room| vectorcraft_doc::cmyk::with_image_room(room, || crate::import::read(&file, &ImportOptions::default())).unwrap();
+        for room in [need - 1, 1] {
+            let r = read(room);
+            assert_eq!(blobs(&r.document).len(), 1, "{space}: {:?}", r.warnings);
+            assert!(!blobs(&r.document)[0].is_cmyk(), "{space}: in RGB");
+            assert!(r.warnings.iter().any(|w| w == warning), "{space}, {room} bytes: {:?}", r.warnings);
+        }
+        let r = read(need);
+        assert!(!r.warnings.iter().any(|w| w == warning), "{space}: {:?}", r.warnings);
+        assert_eq!(blobs(&r.document)[0].is_cmyk(), warning == UNREAD, "{space}: its inks, or the tints of one");
+    }
+}
+
 #[test]
 fn cmyk_images_with_odd_samples_open_in_rgb_with_a_warning() {
     let four_bits = cmyk_dict(2, 2, "").replace("/BitsPerComponent 8", "/BitsPerComponent 4");
@@ -641,6 +676,170 @@ fn a_dcs_image_converts_only_the_spot_ink_chosen() {
     assert_eq!(get("Spot Orange"), Some(vec![128, 0]));
 }
 
+/// The composite PDF page of In-RIP Separations: without Preserve CMYK Numbers an untagged CMYK
+/// image and one in the page's own profile take the inks that a fill of their color takes, while an
+/// image that holds the plates of its file keeps its numbers.
+#[test]
+fn an_in_rip_pdf_page_separates_an_untagged_cmyk_image_as_it_does_a_fill() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    // Solid cyan, magenta and yellow without black, part of which separates into black.
+    let ink = [255u8, 255, 255, 0];
+    let settings = |preserve: bool, intent: &str| -> PrintSettings {
+        let color = json!({"profile": GENERIC_CMYK, "preserveNumbers": preserve, "intent": intent});
+        serde_json::from_value(json!({"color": color, "output": {"mode": "inRipSeparations"}})).unwrap()
+    };
+    let printed = |blob: ImageBlob, preserve: bool, intent: &str| {
+        let report = print(&image_doc(blob, 2, 1), &PrintOptions { settings: settings(preserve, intent), ..Default::default() }).unwrap();
+        let back = import(&report.bytes).unwrap();
+        let images = all_images(&back);
+        assert_eq!(images.len(), 1);
+        images[0].cmyk().unwrap().data
+    };
+    let filled = |preserve: bool, intent: &str| {
+        let mut d = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let paint = Paint::solid(Color::cmyk(1.0, 1.0, 1.0, 0.0));
+        let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        let n = Node::path(d.alloc_id(), square, Appearance::basic(paint, Paint::None, 0.0));
+        let n_id = n.id;
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let job = plan(&d, &PrintOptions { settings: settings(preserve, intent), ..Default::default() }).unwrap();
+        let Some(Color::Cmyk { c, m, y, k }) = job.doc.node(n_id).unwrap().appearance.fill_paint().color() else { panic!("a CMYK fill") };
+        flat([c, m, y, k].map(|v| (v * 255.0).round() as u8), 2)
+    };
+    let untagged = || ImageBlob::cmyk_tiff(&Inks::new(2, 1, flat(ink, 2)).unwrap()).unwrap();
+    for intent in ["relativeColorimetric", "perceptual"] {
+        assert_eq!((printed(untagged(), true, intent), filled(true, intent)), (flat(ink, 2), flat(ink, 2)), "{intent}: the numbers are kept");
+        let want = filled(false, intent);
+        assert!(want[3] > 0, "{intent}: the fill is separated again: {want:?}");
+        let got = printed(untagged(), false, intent);
+        assert!(close(&got, &want, 1), "{intent}: {got:?} vs {want:?}");
+    }
+    let own = cmyk_tiff_with(ink, 2, 1, &cms::icc_bytes(GENERIC_CMYK).unwrap());
+    let got = printed(own, false, "relativeColorimetric");
+    let want = filled(false, "relativeColorimetric");
+    assert!(close(&got, &want, 1), "in the page's own profile: {got:?} vs {want:?}");
+    let plate = |name: &str| InkPlate { name: name.into(), cmyk: [0.0; 4], data: vec![255; 2] };
+    let dcs = Separated::new(2, 1, ["Cyan", "Magenta", "Yellow"].map(plate).to_vec()).unwrap();
+    let dcs = ImageBlob::separated_tiff(&dcs, None, &[]).unwrap();
+    assert_eq!(printed(dcs, false, "relativeColorimetric"), flat(ink, 2), "its file's plates");
+}
+
+/// A CMYK image prints on the plates of Separations the inks it has on the composite PDF page of
+/// In-RIP Separations: its own amounts with Preserve CMYK Numbers, those separated again without,
+/// and those converted from another CMYK profile that it carries.
+#[test]
+fn a_cmyk_image_prints_its_ink_amounts_on_the_plates_of_separations() {
+    let ink = [200u8, 30, 90, 40];
+    let settings = |mode: &str, preserve: bool| -> PrintSettings {
+        serde_json::from_value(json!({"color": {"profile": GENERIC_CMYK, "preserveNumbers": preserve}, "output": {"mode": mode}})).unwrap()
+    };
+    let plate = |d: &Document, preserve: bool, name: &str| {
+        let d = plate_document(d, &settings("separations", preserve), name);
+        let gray = image::load_from_memory(&d.images["img"].bytes).unwrap().into_luma8().into_raw();
+        assert_eq!((gray.len(), gray[0]), (2, gray[1]), "{name}: two pixels alike");
+        255 - gray[0]
+    };
+    let plates = |d: &Document, preserve: bool| cms::PROCESS_PLATES.map(|name| plate(d, preserve, name)).repeat(2);
+    let page = |d: &Document, preserve: bool| {
+        let report = print(d, &PrintOptions { settings: settings("inRipSeparations", preserve), ..Default::default() }).unwrap();
+        all_images(&import(&report.bytes).unwrap())[0].cmyk().unwrap().data
+    };
+    let untagged = image_doc(ImageBlob::cmyk_tiff(&Inks::new(2, 1, flat(ink, 2)).unwrap()).unwrap(), 2, 1);
+    assert_eq!(plates(&untagged, true), flat(ink, 2), "the amounts are kept");
+    assert_eq!(plate(&untagged, true, "Gold"), 0, "no other ink prints it");
+    let other = image_doc(cmyk_tiff_with(ink, 2, 1, &cms::icc_bytes(cms::FOGRA52_CMYK).unwrap()), 2, 1);
+    for (what, d, preserve) in [("separated again", &untagged, false), ("converted", &other, true), ("converted once", &other, false)] {
+        let (got, want) = (plates(d, preserve), page(d, preserve));
+        assert_ne!(got, flat(ink, 2), "{what}");
+        assert!(close(&got, &want, 1), "{what}: {got:?} vs {want:?}");
+    }
+    // A profile that can't be used keeps the amounts, with one warning for the plates.
+    let mut broken = image_doc(cmyk_tiff_with(ink, 2, 1, &cmyk_profile(|_| {})), 2, 1);
+    assert_eq!(plates(&broken, false), plates(&broken, true));
+    let warnings = |d: &Document| {
+        let warnings = plan(d, &PrintOptions { settings: settings("separations", true), ..Default::default() }).unwrap().warnings;
+        warnings.iter().filter(|w| *w == crate::output::CMYK_PROFILE_UNUSED).count()
+    };
+    assert_eq!(warnings(&broken), 1);
+    Arc::make_mut(&mut broken.layers[0]).visible = false;
+    assert_eq!(warnings(&broken), 0, "the image's layer doesn't print");
+}
+
+/// A one-row TIFF of `pixels`: CMYK, an unspecified extra sample and an associated alpha, 8 bits each.
+fn cmyk_tiff_with_late_alpha(pixels: &[[u8; 6]]) -> ImageBlob {
+    let entries = 10u32;
+    let depths = 8 + 2 + entries * 12 + 4;
+    let data: Vec<u8> = pixels.concat();
+    let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
+    bytes.extend((entries as u16).to_le_bytes());
+    for (tag, kind, count, value) in [
+        (256u16, 4u16, 1u32, pixels.len() as u32),
+        (257, 4, 1, 1),
+        (258, 3, 6, depths),
+        (259, 3, 1, 1),
+        (262, 3, 1, 5),
+        (273, 4, 1, depths + 12),
+        (277, 3, 1, 6),
+        (278, 4, 1, 1),
+        (279, 4, 1, data.len() as u32),
+        (338, 3, 2, 1 << 16), // ExtraSamples 0, then 1.
+    ] {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend([8, 0].repeat(6));
+    bytes.extend(data);
+    ImageBlob::new("image/tiff", bytes)
+}
+
+#[test]
+fn a_cmyk_image_with_alpha_stays_clear_on_the_plates_of_separations() {
+    let blob = cmyk_tiff_with_late_alpha(&[[0, 0, 0, 255, 9, 255], [0, 0, 0, 0, 9, 0]]);
+    assert!(blob.is_cmyk() && blob.cmyk().is_some(), "its inks are read without the alpha");
+    let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    let plate = plate_document(&image_doc(blob, 2, 1), &settings, "Black");
+    let pixels = image::load_from_memory(&plate.images["img"].bytes).unwrap().into_rgba8();
+    assert_eq!((pixels.get_pixel(0, 0)[3], pixels.get_pixel(1, 0)[3]), (255, 0));
+}
+
+/// The CMYK images of an opacity mask keep their ink amounts on the composite PDF page of In-RIP
+/// Separations, although the same image on the page is separated again: other amounts would hide
+/// other parts of the masked object.
+#[test]
+fn an_in_rip_pdf_page_keeps_the_inks_of_an_opacity_mask_image() {
+    let ink = [255u8, 255, 255, 0];
+    let mut d = image_doc(ImageBlob::cmyk_tiff(&Inks::new(2, 1, flat(ink, 2)).unwrap()).unwrap(), 2, 1);
+    let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+    let image = children[0].kind.clone();
+    let art = Node::new(d.alloc_id(), image);
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 15.0));
+    let mask = vectorcraft_doc::OpacityMask::new(art, true);
+    let n = Node::path(d.alloc_id(), square, Appearance::basic(paint, Paint::None, 0.0)).with_mask(Some(Box::new(mask)));
+    d.insert(d.default_layer(), 1, n).unwrap();
+    let color = json!({"profile": GENERIC_CMYK, "preserveNumbers": false});
+    let settings: PrintSettings = serde_json::from_value(json!({"color": color, "output": {"mode": "inRipSeparations"}})).unwrap();
+    let report = print(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+    let file = Pdf::new(Arc::new(report.bytes)).unwrap();
+    let mut images: Vec<Vec<u8>> = file
+        .objects()
+        .into_iter()
+        .filter_map(|o| match o {
+            Object::Stream(s) if s.dict().get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Image") => {
+                Some(s.decoded().unwrap().into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 2, "one on the page and one in the mask");
+    images.retain(|data| *data != flat(ink, 2));
+    assert_eq!(images.len(), 1, "the mask's keeps its amounts");
+    assert!(images[0][3] > 0, "the page's is separated again: {:?}", images[0]);
+}
+
 #[test]
 fn the_output_settings_convert_cmyk_images_and_compression_recompresses_them_in_cmyk() {
     let ink = [0u8, 102, 255, 0];
@@ -715,6 +914,29 @@ fn the_output_settings_convert_cmyk_images_and_compression_recompresses_them_in_
     assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
 }
 
+/// A CMYK image prints like the solid colors of its document: with its own numbers, tagged with the
+/// document's CMYK profile or untagged, or in sRGB.
+#[test]
+fn a_cmyk_image_prints_as_document_colors_says() {
+    let ink = [74u8, 255, 250, 102];
+    let d = image_doc(ImageBlob::cmyk_tiff(&Inks::new(4, 4, flat(ink, 16)).unwrap()).unwrap(), 4, 4);
+    let printed = |colors| {
+        let bytes = print(&d, &PrintOptions { created: Some(1_700_000_000), colors, ..Default::default() }).unwrap().bytes;
+        let mut w = written(&bytes);
+        assert_eq!(w.len(), 1, "{colors:?}");
+        (w.remove(0), all_images(&import(&bytes).unwrap())[0].clone())
+    };
+    let (tagged, blob) = printed(DocumentColors::Profile);
+    assert_eq!((tagged.space.as_str(), tagged.icc_n), ("ICCBased", Some(4)));
+    assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
+    let (device, blob) = printed(DocumentColors::Device);
+    assert_eq!(device.space, "DeviceCMYK");
+    assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
+    let (srgb, blob) = printed(DocumentColors::Srgb);
+    assert_eq!(srgb.space, "DeviceRGB");
+    assert!(!blob.is_cmyk());
+}
+
 /// A version 2.1 output profile of CMYK colors with a one-tag table (`cprt`), its header and table
 /// consistent with its size; `edit` changes it after it is made.
 fn cmyk_profile(edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -746,7 +968,7 @@ fn cmyk_jpeg_with(inks: &[u8], w: u16, h: u16, icc: &[u8]) -> Vec<u8> {
 /// stores a CMYK JPEG that carries one).
 fn cmyk_tiff_with(ink: [u8; 4], w: u16, h: u16, icc: &[u8]) -> ImageBlob {
     let jpg = cmyk_jpeg_with(&flat(ink, usize::from(w) * usize::from(h)), w, h, icc);
-    let (tiff, _) = vectorcraft_doc::cmyk::turned_cmyk(&jpg, image::metadata::Orientation::NoTransforms, None).unwrap();
+    let (tiff, _) = vectorcraft_doc::cmyk::turned_cmyk(&jpg, image::metadata::Orientation::NoTransforms, None).unwrap().unwrap();
     let blob = ImageBlob::new("image/tiff", tiff);
     assert_eq!(blob.cmyk_icc_profile().as_deref(), Some(icc), "the TIFF carries the profile");
     blob
@@ -824,6 +1046,368 @@ fn a_cmyk_image_that_keeps_its_numbers_carries_its_cmyk_profile() {
     tagged(&w, &s);
     assert!(w.smask, "{w:?}");
     assert!(!String::from_utf8_lossy(&bytes).contains("/S/Luminosity"), "no luminosity soft mask");
+}
+
+/// Built-in press `icc` as another version of the app might write it: the same tables in a file
+/// that differs.
+fn by_another_version(icc: &[u8]) -> Vec<u8> {
+    let mut icc = icc.to_vec();
+    // The creator signature, in the header.
+    icc[80] ^= 1;
+    icc
+}
+
+/// An image in the output intent's press is DeviceCMYK in PDF/X-1a and PDF/X-3 with its inks as
+/// they were, whichever version of the app wrote the press's profile. Black must stay K alone.
+#[test]
+fn an_image_in_the_output_intents_press_is_device_cmyk_whichever_version_tagged_it() {
+    let black = [0, 0, 0, 255];
+    let icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    for standard in ["pdfX1a", "pdfX3"] {
+        for icc in [icc.to_vec(), by_another_version(&icc)] {
+            let mut d = image_doc(cmyk_tiff_with(black, 4, 4, &icc), 4, 4);
+            d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+            let s = opts(json!({"standard": standard, "output": {"outputIntent": cms::FOGRA51_CMYK}}));
+            let out = export_with_report(&d, &s).unwrap();
+            let images = written(&out.bytes);
+            assert_eq!(images.len(), 1, "{standard}");
+            assert_eq!(images[0].space, "DeviceCMYK", "{standard}");
+            assert_eq!(all_images(&import(&out.bytes).unwrap())[0].cmyk().unwrap().data, flat(black, 16), "{standard}");
+        }
+    }
+}
+
+/// With Preserve Numbers to a CMYK destination, a CMYK image that carries a CMYK profile other than
+/// the destination's is converted from that profile to the destination, masked or not, and is not
+/// tagged with the profile its old numbers were in. An untagged image and one that carries the
+/// destination's profile keep their numbers, and so does one whose profile the color engine can't
+/// use, with a warning.
+#[test]
+fn preserve_numbers_converts_a_cmyk_image_that_carries_another_profile() {
+    let ink = [0u8, 102, 255, 0];
+    let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let dest = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let source = cms::active();
+    let from = source.with_cmyk_icc(&own).unwrap();
+    let to = source.with_cmyk_icc(&dest).unwrap();
+    let units = |v: [u8; 4]| v.map(|v| f32::from(v) / 255.0);
+    let convert = |v: [u8; 4]| {
+        let [c, m, y, k] = units(v);
+        let Color::Cmyk { c, m, y, k } = from.convert_into(&to, &Color::Cmyk { c, m, y, k }, source.settings().intent) else {
+            panic!("a CMYK color converts to CMYK");
+        };
+        [c, m, y, k].map(|v| (v * 255.0).round() as u8)
+    };
+    let want = convert(ink);
+    assert!(!close(&want, &ink, 3), "the two profiles give other numbers: {want:?}");
+    let export = |d: &Document, profiles: &str| {
+        let s = json!({"output": {"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": profiles}});
+        let out = export_with_report(d, &opts(s.clone())).unwrap_or_else(|e| panic!("{s}: {e}"));
+        let w: Vec<Written> = written(&out.bytes).into_iter().filter(|w| w.space != "DeviceGray").collect();
+        assert_eq!(w.len(), 1, "{s}: {w:?}");
+        let back = import(&out.bytes).unwrap();
+        let inks: Vec<Vec<u8>> = all_images(&back).iter().filter_map(|b| b.cmyk()).map(|i| i.data).collect();
+        assert_eq!(inks.len(), 1, "{s}");
+        (w.into_iter().next().unwrap(), inks.into_iter().next().unwrap(), out.warnings)
+    };
+    for profiles in ["default", "all"] {
+        let (w, inks, warnings) = export(&image_doc(cmyk_tiff_with(ink, 4, 4, &own), 4, 4), profiles);
+        assert_eq!(inks.len(), 64, "{profiles}");
+        assert!(inks.as_chunks::<4>().0.iter().all(|p| close(p, &want, 3)), "{profiles}: {:?} vs {want:?}", &inks[..4]);
+        assert!(w.icc.as_deref() != Some(&*own), "{profiles}: not tagged with the profile it left");
+        assert!(warnings.is_empty(), "{profiles}: {warnings:?}");
+        // Masked, it is converted the same way.
+        let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+        d.images.insert("img".into(), cmyk_tiff_with(ink, 2, 2, &own));
+        let (w, inks, _) = export(&d, profiles);
+        assert!(w.smask, "{profiles}: {w:?}");
+        assert_eq!(inks.len(), 16, "{profiles}");
+        assert!(inks.as_chunks::<4>().0.iter().all(|p| close(p, &want, 3)), "{profiles}, masked: {inks:?} vs {want:?}");
+        // Untagged, or in the destination's profile: the numbers as they were.
+        let untagged = ImageBlob::cmyk_tiff(&Inks::new(4, 4, flat(ink, 16)).unwrap()).unwrap();
+        for blob in [untagged, cmyk_tiff_with(ink, 4, 4, &dest), cmyk_tiff_with(ink, 4, 4, &by_another_version(&dest))] {
+            let (_, inks, _) = export(&image_doc(blob, 4, 4), profiles);
+            assert_eq!(inks, flat(ink, 16), "{profiles}");
+        }
+        // A profile the color engine can't use: the numbers as they were, with a warning.
+        let (_, inks, warnings) = export(&image_doc(cmyk_tiff_with(ink, 4, 4, &cmyk_profile(|_| {})), 4, 4), profiles);
+        assert_eq!(inks, flat(ink, 16), "{profiles}");
+        assert_eq!(warnings, [crate::output::CMYK_PROFILE_UNUSED], "{profiles}");
+        // So does a malformed one, which tags nothing.
+        let broken = cmyk_profile(|i| i[136..140].copy_from_slice(&150u32.to_be_bytes()));
+        let jpg = ImageBlob::new("image/jpeg", cmyk_jpeg_with(&flat(ink, 16), 4, 4, &broken));
+        assert!(jpg.cmyk_icc_profile().is_some() && crate::images::cmyk_icc(&jpg).is_none());
+        let (_, inks, warnings) = export(&image_doc(jpg, 4, 4), profiles);
+        assert!(close(&inks, &flat(ink, 16), 3), "{profiles}: {inks:?}");
+        assert_eq!(warnings, [crate::output::CMYK_PROFILE_UNUSED], "{profiles}");
+    }
+    // The converted inks look in the destination as the image's inks did in its own profile: a
+    // color both profiles print, compared in Lab.
+    let soft = [51u8, 38, 38, 13];
+    let (_, inks, _) = export(&image_doc(cmyk_tiff_with(soft, 4, 4, &own), 4, 4), "default");
+    let got = inks.get(..4).and_then(|p| <[u8; 4]>::try_from(p).ok()).unwrap();
+    assert!(!close(&got, &soft, 0), "converted: {got:?}");
+    let de = cms::lab::delta_e2000(from.cmyk_to_lab(units(soft)), to.cmyk_to_lab(units(got)));
+    assert!(de < 2.0, "ΔE2000 {de} for {soft:?} → {got:?}");
+
+    let x1a = opts(json!({"standard": "pdfX1a", "output": {"outputIntent": cms::FOGRA51_CMYK}}));
+    let out = export_with_report(&image_doc(cmyk_tiff_with(ink, 4, 4, &own), 4, 4), &x1a).unwrap();
+    let images = written(&out.bytes);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].space, "DeviceCMYK");
+    let back = import(&out.bytes).unwrap();
+    let inks = all_images(&back)[0].cmyk().unwrap().data;
+    assert!(inks.as_chunks::<4>().0.iter().all(|p| close(p, &want, 3)), "PDF/X-1a: {inks:?} vs {want:?}");
+}
+
+/// A declared but malformed profile must be reported, even if the CMYK profile reader filters
+/// it out. Keep the original ink values in both the JPEG and TIFF export paths.
+#[test]
+fn preserve_numbers_warns_about_malformed_cmyk_profile_metadata() {
+    let ink = [0, 102, 255, 0];
+    let jpeg = cmyk_jpeg_with(&flat(ink, 4), 2, 2, &[0; 64]);
+    let mut incomplete = jpeg.clone();
+    let marker = incomplete.windows(12).position(|bytes| bytes == b"ICC_PROFILE\0").unwrap();
+    incomplete[marker + 13] = 2; // Only the first of the two declared APP2 segments is present.
+    let icc = cmyk_profile(|_| {});
+    let mut tiff = cmyk_tiff_with(ink, 2, 2, &icc);
+    // The fixture writer emits a little-endian TIFF. Edit the ICC entry's field type in IFD0.
+    let mut unknown_type = tiff.clone();
+    let bytes = Arc::make_mut(&mut unknown_type.bytes);
+    assert_eq!(&bytes[..4], b"II*\0");
+    let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let count = usize::from(u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()));
+    let first = ifd + 2;
+    let (entries, _) = bytes[first..first + 12 * count].as_chunks_mut::<12>();
+    let entry = entries.iter_mut().find(|entry| entry[..2] == 34675u16.to_le_bytes()).unwrap();
+    entry[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+    let start = tiff.bytes.windows(icc.len()).position(|bytes| bytes == icc).unwrap();
+    Arc::make_mut(&mut tiff.bytes)[start + 16..start + 20].copy_from_slice(b"RGB ");
+    let untagged_tiff = ImageBlob::cmyk_tiff(&tiff.cmyk().unwrap()).unwrap();
+    let cases = [
+        ("invalid JPEG profile", ImageBlob::new("image/jpeg", jpeg), true),
+        ("incomplete JPEG profile", ImageBlob::new("image/jpeg", incomplete), true),
+        ("wrong TIFF profile color space", tiff, true),
+        ("unknown TIFF ICC field type", unknown_type, true),
+        ("untagged JPEG", ImageBlob::new("image/jpeg", cmyk_jpeg(&flat(ink, 4), 2, 2)), false),
+        ("untagged TIFF", untagged_tiff, false),
+    ];
+    let options = opts(json!({"output": {"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": "all"}}));
+    let destination = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    for (case, blob, warns) in cases {
+        assert!(blob.cmyk_icc_profile().is_none(), "case {case}");
+        let original = blob.cmyk().unwrap().data;
+        let out = export_with_report(&image_doc(blob, 2, 2), &options).unwrap();
+        let expected = if warns { &[crate::output::CMYK_PROFILE_UNUSED][..] } else { &[] };
+        assert_eq!(out.warnings, expected, "case {case}");
+        let images = written(&out.bytes);
+        assert_eq!(images.len(), 1, "case {case}");
+        assert!(images[0].icc.as_deref() == Some(&*destination), "case {case} should use the destination profile");
+        assert!(!images[0].data.windows(12).any(|bytes| bytes == b"ICC_PROFILE\0"), "case {case}");
+        let back = import(&out.bytes).unwrap();
+        assert_eq!(all_images(&back)[0].cmyk().unwrap().data, original, "case {case}");
+    }
+}
+
+#[test]
+fn cmyk_jpeg_reports_zip_when_it_cannot_strip_the_profile_in_place() {
+    let inks = [0, 102, 255, 0, 32, 90, 200, 8, 16, 70, 180, 10, 5, 130, 220, 2];
+    let mut jpeg = cmyk_jpeg_with(&inks, 2, 2, &[0; 64]);
+    let marker = jpeg.windows(12).position(|bytes| bytes == b"ICC_PROFILE\0").unwrap();
+    jpeg[marker + 13] = 2; // The second declared ICC segment is missing.
+    let mut padded = jpeg.clone();
+    padded.splice(marker - 4..marker - 4, [0, 0, 0]);
+    let mut after_scan = jpeg.clone();
+    let length = usize::from(u16::from_be_bytes(jpeg[marker - 2..marker].try_into().unwrap()));
+    let segment = after_scan.drain(marker - 4..marker - 2 + length).collect::<Vec<_>>();
+    let eoi = after_scan.len() - 2;
+    assert_eq!(after_scan[eoi..], [0xff, 0xd9]);
+    after_scan.splice(eoi..eoi, segment);
+
+    for (bytes, codec, preserve, filter, warns_zip) in [
+        (&padded, "jpeg", true, "FlateDecode", true),
+        (&padded, "auto", true, "FlateDecode", true),
+        (&padded, "jpeg", false, "FlateDecode", true),
+        (&padded, "zip", true, "FlateDecode", false),
+        (&after_scan, "jpeg", false, "FlateDecode", true),
+        (&jpeg, "jpeg", true, "DCTDecode", false),
+    ] {
+        let blob = ImageBlob::new("image/jpeg", bytes.clone());
+        let original = blob.cmyk().unwrap().data;
+        let output = if preserve {
+            json!({"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": "all"})
+        } else {
+            json!({"conversion": "none", "profiles": "none"})
+        };
+        let options = opts(json!({"compression": {"color": {"compression": codec}}, "output": output}));
+        let out = export_with_report(&image_doc(blob, 2, 2), &options).unwrap();
+        let images = written(&out.bytes);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].filter.as_deref(), Some(filter));
+        assert!(!images[0].data.windows(12).any(|bytes| bytes == b"ICC_PROFILE\0"));
+        let back = import(&out.bytes).unwrap();
+        assert_eq!(all_images(&back)[0].cmyk().unwrap().data, original);
+        let zip_warning = out.warnings.iter().any(|w| w.contains("ZIP instead of JPEG"));
+        let profile_warning = out.warnings.iter().any(|w| w == crate::output::CMYK_PROFILE_UNUSED);
+        assert_eq!(zip_warning, warns_zip, "{codec}, {output}: {:?}", out.warnings);
+        assert_eq!(profile_warning, preserve, "{codec}, {output}: {:?}", out.warnings);
+        assert_eq!(out.warnings.len(), usize::from(warns_zip) + usize::from(preserve), "{codec}, {output}: {:?}", out.warnings);
+    }
+}
+
+#[test]
+fn untagged_padded_cmyk_jpeg_keeps_its_original_dct_data() {
+    let mut jpeg = cmyk_jpeg(&flat([0, 102, 255, 0], 4), 2, 2);
+    let sof = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    jpeg.splice(sof..sof, [0, 0, 0]);
+    let blob = ImageBlob::new("image/jpeg", jpeg.clone());
+    assert!(blob.cmyk().is_some());
+    let options = opts(json!({"output": {"profiles": "none"}}));
+    let out = export_with_report(&image_doc(blob, 2, 2), &options).unwrap();
+    let images = written(&out.bytes);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].filter.as_deref(), Some("DCTDecode"));
+    assert_eq!(images[0].data, jpeg);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+fn without_saturation(full: &[u8]) -> Vec<u8> {
+    let mut relative_only = full.to_vec();
+    let entries = u32::from_be_bytes(relative_only[128..132].try_into().unwrap()) as usize;
+    let (tags, _) = relative_only[132..132 + 12 * entries].as_chunks_mut::<12>();
+    let saturation = tags.iter_mut().find(|entry| &entry[..4] == b"A2B2").unwrap();
+    saturation[..4].copy_from_slice(b"tesT");
+    relative_only
+}
+
+/// A profile that works for Relative Colorimetric can still lack a Saturation transform. Both
+/// image paths keep the source numbers and warn in that case.
+#[test]
+fn preserve_numbers_keeps_cmyk_inks_when_the_selected_intent_is_unavailable() {
+    let ink = [0, 102, 255, 0];
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let relative_only = without_saturation(&full);
+    // PDF 1.5 supports embedding the fixture's ICC version as an image profile.
+    let options = opts(json!({
+        "compatibility": "1.5",
+        "output": {"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": "all"}
+    }));
+    let destination = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    for (profile, intent, converts) in [
+        (&*relative_only, cms::Intent::Saturation, false),
+        (&*relative_only, cms::Intent::RelativeColorimetric, true),
+        (&*full, cms::Intent::Saturation, true),
+    ] {
+        for masked in [false, true] {
+            let blob = cmyk_tiff_with(ink, 2, 2, profile);
+            let original = blob.cmyk().unwrap().data;
+            let d = if masked {
+                let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+                d.images.insert("img".into(), blob);
+                d
+            } else {
+                image_doc(blob, 2, 2)
+            };
+            let context = cms::Cms::new(&cms::ColorSettings { intent, ..cms::ColorSettings::default() }).unwrap();
+            let out = cms::with_active(Arc::new(context), || export_with_report(&d, &options)).unwrap();
+            let back = import(&out.bytes).unwrap();
+            let inks = all_images(&back).iter().find_map(|blob| blob.cmyk()).unwrap();
+            let images = written(&out.bytes);
+            let image = images.iter().find(|w| w.space != "DeviceGray").unwrap();
+            assert_eq!(image.smask, masked, "{intent:?}");
+            if converts {
+                assert_ne!(inks.data, original, "{intent:?}, masked {masked}");
+                assert!(image.icc.as_deref() == Some(&*destination), "{intent:?}, masked {masked} should use the destination profile");
+                assert!(out.warnings.is_empty(), "{intent:?}, masked {masked}: {:?}", out.warnings);
+            } else {
+                assert_eq!(out.warnings, [crate::output::CMYK_PROFILE_UNUSED], "{intent:?}, masked {masked}");
+                assert_eq!(inks.data, original, "{intent:?}, masked {masked}");
+                assert!(image.icc.as_deref() == Some(profile), "{intent:?}, masked {masked} should keep the original profile");
+            }
+        }
+    }
+}
+
+/// Preserve Numbers must report profile loss if the selected intent is unavailable
+/// and the output PDF version cannot embed the original profile.
+#[test]
+fn preserve_numbers_warns_when_pdf_version_cannot_embed_the_failed_source_profile() {
+    let ink = [0, 102, 255, 0];
+    let profile = without_saturation(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap());
+    assert_eq!(profile[8], 4);
+    let options = opts(json!({
+        "compatibility": "1.4",
+        "output": {"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": "all"}
+    }));
+    let blob = ImageBlob::new("image/jpeg", cmyk_jpeg_with(&flat(ink, 4), 2, 2, &profile));
+    let original = blob.cmyk().unwrap().data;
+    let context = cms::Cms::new(&cms::ColorSettings { intent: cms::Intent::Saturation, ..cms::ColorSettings::default() }).unwrap();
+    let context = Arc::new(context);
+    let destination = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    for masked in [false, true] {
+        let d = if masked {
+            let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+            d.images.insert("img".into(), blob.clone());
+            d
+        } else {
+            image_doc(blob.clone(), 2, 2)
+        };
+        let out = cms::with_active(context.clone(), || export_with_report(&d, &options)).unwrap();
+        let images = written(&out.bytes);
+        let image = images.iter().find(|w| w.space != "DeviceGray").unwrap();
+        assert_eq!(image.smask, masked);
+        assert!(image.icc.as_deref() == Some(&*destination));
+        let back = import(&out.bytes).unwrap();
+        assert_eq!(all_images(&back).iter().find_map(|blob| blob.cmyk()).unwrap().data, original);
+        assert!(out.warnings.iter().any(|warning| warning.contains("source profile was omitted")), "{:?}", out.warnings);
+        assert!(!image.data.windows(12).any(|bytes| bytes == b"ICC_PROFILE\0"));
+    }
+}
+
+#[test]
+fn preserve_numbers_omits_cmyk_jpeg_when_its_profile_cannot_be_removed() {
+    let profile = without_saturation(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap());
+    let mut frame = cmyk_jpeg(&flat([0, 102, 255, 0], 4), 2, 2);
+    // Above the CMYK decoder's pixel limit and below the PDF writer's passthrough limit.
+    let sof = frame.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    frame[sof + 5..sof + 9].copy_from_slice(&[0x20, 0x08, 0x20, 0x08]);
+    let mut jpeg = vectorcraft_doc::cmyk::jpeg_with_icc(&frame, &profile).unwrap();
+    let marker = jpeg.windows(12).position(|bytes| bytes == b"ICC_PROFILE\0").unwrap();
+    jpeg.splice(marker - 4..marker - 4, [0, 0, 0]);
+    let blob = ImageBlob::new("image/jpeg", jpeg.clone());
+    assert!(blob.cmyk_icc_profile().as_deref() == Some(profile.as_slice()));
+    assert!(blob.is_cmyk() && blob.cmyk().is_none());
+    let doc = image_doc(blob, 2, 2);
+    let context = Arc::new(cms::Cms::new(&cms::ColorSettings { intent: cms::Intent::Saturation, ..cms::ColorSettings::default() }).unwrap());
+    let export = |compatibility| {
+        let settings = opts(json!({
+            "compatibility": compatibility,
+            "output": {"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": "all"}
+        }));
+        cms::with_active(context.clone(), || export_with_report(&doc, &settings)).unwrap()
+    };
+    let kept = export("1.5");
+    let images = written(&kept.bytes);
+    assert_eq!(images.len(), 1);
+    assert!(images[0].data == jpeg);
+    assert_eq!(kept.warnings, [crate::output::CMYK_PROFILE_UNUSED]);
+
+    let omitted = export("1.4");
+    assert!(written(&omitted.bytes).is_empty(), "{:?}", omitted.warnings);
+    assert_eq!(omitted.warnings, ["an image couldn't be decoded and is missing from the picture"]);
+
+    // Requesting ZIP forces the retry. With only the destination profile requested, the DCT
+    // stream is eligible for passthrough but the PDF image must use the destination color space.
+    let destination_only = opts(json!({
+        "compatibility": "1.5",
+        "compression": {"color": {"compression": "zip"}},
+        "output": {"conversion": "preserveNumbers", "destination": cms::FOGRA51_CMYK, "profiles": "destination"}
+    }));
+    let untagged = cms::with_active(context.clone(), || export_with_report(&doc, &destination_only)).unwrap();
+    let images = written(&untagged.bytes);
+    assert_eq!(images.len(), 1);
+    assert!(images[0].data == jpeg);
+    assert!(images[0].icc.as_deref() == Some(&*cms::icc_bytes(cms::FOGRA51_CMYK).unwrap()));
 }
 
 /// When CMYK colors are DeviceCMYK in the output intent's profile, a CMYK image that carries that
@@ -999,7 +1583,7 @@ fn a_kept_cmyk_jpeg_declaring_too_many_pixels_is_left_out() {
 /// A CMYK JPEG whose inks can't be read (it declares more pixels than CMYK images are decoded
 /// with, though fewer than the writer embeds) is written with its own numbers only when they are
 /// kept: when the Output settings convert its colors it is left out with a warning, in every
-/// standard.
+/// standard. A print job in sRGB prints it as it is, with a warning.
 #[test]
 fn a_cmyk_jpeg_whose_inks_cant_be_read_is_left_out_when_its_colors_are_converted() {
     let mut jpg = cmyk_jpeg(&flat([0, 102, 255, 0], 4), 2, 2);
@@ -1026,6 +1610,10 @@ fn a_cmyk_jpeg_whose_inks_cant_be_read_is_left_out_when_its_colors_are_converted
         let other = out.warnings.iter().any(|w| w.contains("couldn't be decoded") || w.contains("written as it is"));
         assert!(!other, "{s}: {:?}", out.warnings);
     }
+    let job = print(&d, &PrintOptions { created: Some(1_700_000_000), colors: DocumentColors::Srgb, ..Default::default() }).unwrap();
+    let kept = written(&job.bytes);
+    assert!(kept.len() == 1 && kept[0].space == "DeviceCMYK", "printed as it is: {kept:?}");
+    assert_eq!(job.warnings, ["an image couldn't be converted to sRGB: it prints in its own colors"]);
 }
 
 /// The profile each transparency group of written PDF `bytes` blends in: its ICC-based space's
@@ -1694,6 +2282,35 @@ fn dithered_and_perceptual_gradients_of_cmyk_stops_are_written_as_cmyk_images() 
     let w = written(&export_with_report(&d, &opts(json!({"output": {"conversion": "destination", "destination": SRGB}}))).unwrap().bytes);
     assert_eq!(w.len(), 1, "{w:?}");
     assert_ne!(w[0].space, "DeviceCMYK", "converted to RGB");
+}
+
+/// The image of a dithered or contour gradient between two spot inks shows them printed over each
+/// other, as the canvas draws it; with a process color at one end the two mix evenly.
+#[test]
+fn an_image_of_a_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let halfway = |kind: GradientKind, spot: bool| {
+        let stops = colors.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+        let mut d = gradient_doc(ColorMode::Rgb, Gradient { dither: kind == GradientKind::Linear, ..Gradient::new(kind, stops.collect()) });
+        d.raster_effects_ppi = 144.0;
+        for (name, color) in colors {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: spot || name == "Warm" });
+        }
+        let back = import(&export_with_report(&d, &opts(json!({}))).unwrap().bytes).unwrap();
+        let image = craft_image_codecs::decode(&all_images(&back)[0].bytes).unwrap();
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        assert_eq!((w, h), (200, 200), "{kind:?}");
+        // Halfway across, or halfway from the edge to the contour's 12 points.
+        let x = if kind == GradientKind::Contour { 12 } else { w / 2 };
+        image.to_rgba8()[(h / 2 * w + x) * 4..][..3].to_vec()
+    };
+    for kind in [GradientKind::Linear, GradientKind::Contour] {
+        // Half of each ink lets half of the red through, 0.65 × 0.5 of the green and 0.5 × 0.5 of
+        // the blue.
+        let (over, even) = (halfway(kind, true), halfway(kind, false));
+        assert!(close(&over, &[128, 83, 64], 8), "{kind:?} between spot inks: {over:?}");
+        assert!(close(&even, &[128, 38, 0], 8), "{kind:?} to a process color: {even:?}");
+    }
 }
 
 /// The colors between two stops mixed around the hue wheel are not mixes of the stops' inks: a

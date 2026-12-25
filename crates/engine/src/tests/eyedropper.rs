@@ -1,6 +1,7 @@
 //! Eyedropper Options and modes (M3.52): the Picks Up / Applies trees, type attributes, Alt-click
 //! (reverse) and Shift+Alt-click (append), image pixels, colour models and the preference.
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ImageBlob, ImageObject, Justify, LineCap, Node, NodeKind};
@@ -43,6 +44,178 @@ fn source_and_target(s: &mut Session) -> (NodeId, NodeId) {
     s.execute("paint.default", &json!({})).unwrap();
     s.execute("stroke.set", &json!({"weight": 2})).unwrap();
     (src, dst)
+}
+
+/// Two synthetic overlapping rectangles supply editable parts and hidden construction paths.
+fn live_paint_sampling_selection(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    use vectorcraft_tools::builder::{edge_near, face_at};
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.default", &json!({})).unwrap();
+    let a = rect(s, 10.0);
+    let b = rect(s, 35.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = id_of(s.execute("livePaint.make", &json!({})).unwrap());
+    let art = node(s, group);
+    let face = face_at(&art, Point::new(20.0, 35.0)).unwrap().id;
+    let edge = edge_near(&art, Point::new(10.0, 35.0), 0.5).unwrap().id;
+    s.select_tool("livePaintSelection", ViewInfo::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [face.0, edge.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![face, edge]);
+    (group, face, edge)
+}
+
+fn assert_sampling_leaves_other_live_paint_art(s: &Session, before: &Node, face: NodeId, edge: NodeId) {
+    let after = node(s, before.id);
+    assert_eq!(after.appearance, before.appearance);
+    assert_eq!(after.opacity, before.opacity);
+    assert_eq!(after.blend, before.blend);
+    let untouched = |group: &Node| group.children().unwrap().iter().filter(|n| n.id != face && n.id != edge).cloned().collect::<Vec<_>>();
+    assert_eq!(untouched(&after), untouched(before), "unselected parts and hidden construction paths");
+}
+
+#[test]
+fn live_paint_selection_sampling_copies_appearance_to_selected_parts_and_defaults() {
+    let mut s = session();
+    let src = rect(&mut s, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#d52b38"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#254ac7"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 5, "cap": "round"})).unwrap();
+    let source = node(&s, src);
+    let (group, face, edge) = live_paint_sampling_selection(&mut s);
+    s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_len(&s);
+    let edge_weight = node(&s, edge).appearance.stroke_width();
+    let default_weight = s.paint.stroke_width;
+    let v = ViewInfo::default();
+    let press = PointerEvent::new(PointerKind::Down, 325.0, 35.0).with_mods(Mods { alt: true, ..Default::default() });
+
+    s.pointer(&press, v).unwrap();
+    let picked_fill = source.appearance.fill_paint();
+    let picked_stroke = source.appearance.stroke_paint();
+    assert_eq!(node(&s, face).appearance.fill_paint(), picked_fill);
+    let styled_edge = node(&s, edge);
+    assert_eq!(styled_edge.appearance.stroke_paint(), picked_stroke);
+    assert_eq!(styled_edge.appearance.stroke().unwrap().cap, source.appearance.stroke().unwrap().cap);
+    assert_eq!(styled_edge.appearance.stroke_width(), edge_weight, "the pickup option keeps the edge weight");
+    let strokes = |n: &Node| n.appearance.items.iter().filter(|item| !item.is_fill()).count();
+    assert_eq!(strokes(&styled_edge), strokes(before.node(edge).unwrap()), "the existing stroke takes the pick");
+    assert_eq!((&s.paint.fill, &s.paint.stroke, s.paint.stroke_width), (&picked_fill, &picked_stroke, default_weight));
+    let after_press = s.doc().unwrap().doc.clone();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 325.0, 35.0), v).unwrap();
+    assert_eq!(s.doc().unwrap().doc, after_press);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.tool_id(), "livePaintSelection");
+    assert_eq!(node(&s, src), source);
+    assert_sampling_leaves_other_live_paint_art(&s, before.node(group).unwrap(), face, edge);
+    assert_eq!(undo_len(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before, "one undo restores both parts' paint");
+}
+
+#[test]
+fn live_paint_selection_sampling_with_shift_uses_the_active_paint_and_the_point_color() {
+    let mut s = session();
+    let src = rect(&mut s, 300.0);
+    s.execute(
+        "paint.setFill",
+        &json!({"gradient": {
+            "start": [300, 35], "end": [350, 35],
+            "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]
+        }}),
+    )
+    .unwrap();
+    let source = node(&s, src);
+    let (group, face, edge) = live_paint_sampling_selection(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let v = ViewInfo::default();
+    let mods = Mods { alt: true, shift: true, ..Default::default() };
+    for fill_active in [true, false] {
+        s.fill_active = fill_active;
+        let undo = undo_len(&s);
+        let defaults = s.paint.clone();
+        let press = PointerEvent::new(PointerKind::Down, 325.0, 35.0).with_mods(mods);
+        s.pointer(&press, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 325.0, 35.0).with_mods(mods), v).unwrap();
+
+        let face_after = node(&s, face);
+        let edge_after = node(&s, edge);
+        let (applied, current) = if fill_active {
+            assert_eq!(s.paint.stroke, defaults.stroke);
+            assert_eq!(edge_after.appearance.stroke_paint(), before.node(edge).unwrap().appearance.stroke_paint());
+            (face_after.appearance.fill_paint(), &s.paint.fill)
+        } else {
+            assert_eq!(s.paint.fill, defaults.fill);
+            assert_eq!(face_after.appearance.fill_paint(), before.node(face).unwrap().appearance.fill_paint());
+            (edge_after.appearance.stroke_paint(), &s.paint.stroke)
+        };
+        let color = applied.color().expect("a solid point sample");
+        let [r, g, b] = color.to_rgb();
+        assert!(r > 0.1 && b > 0.1 && g < 0.01, "the midpoint mixes both stops: {color:?}");
+        assert_eq!(&applied, current);
+        assert_eq!(edge_after.appearance.stroke_width(), before.node(edge).unwrap().appearance.stroke_width());
+        assert_eq!(node(&s, src), source, "the source still has its gradient");
+        assert_sampling_leaves_other_live_paint_art(&s, before.node(group).unwrap(), face, edge);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(s.tool_id(), "livePaintSelection");
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "undo restores the selected parts");
+    }
+}
+
+#[test]
+fn live_paint_selection_sampling_reads_an_image_with_both_selection_options_off() {
+    let mut s = session();
+    // Two opaque pixels, orange and teal, drawn at 100 pt per pixel.
+    let rgba = vec![255, 128, 0, 255, 0, 128, 128, 255];
+    let image = craft_image_codecs::Image::from_raw(2, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba).unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let src = s
+        .edit("Place", |d, _| {
+            let key = String::from("px");
+            d.images.insert(key.clone(), ImageBlob::png(png.to_vec()));
+            let xf = craft_geom::Affine::translate((300.0, 0.0)) * craft_geom::Affine::scale(100.0);
+            let image = ImageObject { key, width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(image))))
+                .map_err(|e| crate::EngineError::Other(e.to_string()))?;
+            Ok(id)
+        })
+        .unwrap();
+    let (group, face, edge) = live_paint_sampling_selection(&mut s);
+    s.set_tool_option_cmd(&json!({"tool": "livePaintSelection", "values": {"selectFills": false, "selectStrokes": false}})).unwrap();
+    // Ordinary Eyedropper image samples follow the active paint even without Shift.
+    s.fill_active = false;
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let default_fill = s.paint.fill.clone();
+    let undo = undo_len(&s);
+    let v = ViewInfo::default();
+    let alt = Mods { alt: true, ..Default::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 450.0, 50.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 450.0, 50.0), v).unwrap();
+
+    let teal = Paint::solid(Color::rgb8(0, 128, 128));
+    let sampled_face = node(&s, face);
+    assert_eq!(sampled_face.appearance.stroke_paint(), teal);
+    assert_eq!(node(&s, edge).appearance.stroke_paint(), teal);
+    assert_eq!(node(&s, edge).appearance.stroke_width(), before.node(edge).unwrap().appearance.stroke_width());
+    assert_eq!(s.paint.stroke, teal);
+    assert_eq!(s.paint.fill, default_fill);
+    let mut expected_face = before.node(face).unwrap().clone();
+    expected_face.appearance.set_stroke(teal);
+    assert_eq!(sampled_face, expected_face, "only the sampled stroke changes on the face");
+    assert_eq!(&node(&s, src), before.node(src).unwrap());
+    assert_sampling_leaves_other_live_paint_art(&s, before.node(group).unwrap(), face, edge);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.tool_id(), "livePaintSelection");
+    assert_eq!(undo_len(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
 }
 
 #[test]
@@ -154,6 +327,7 @@ fn image_color_sample_sets_only_fill_default_and_clears_stroke() {
     let mut s = session();
     let dst = rect(&mut s, 10.0);
     s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
     let before = (node(&s, dst), s.doc().unwrap().selection.clone());
     s.execute("paint.sampleColor", &json!({"color": "#00ff00", "stroke": false, "ids": [], "clearStroke": true})).unwrap();
     assert_eq!(s.paint.fill.color(), Some(Color::rgb8(0, 255, 0)));
@@ -172,6 +346,175 @@ fn image_color_sample_sets_only_fill_default_and_clears_stroke() {
     ] {
         assert!(s.execute("paint.sampleColor", &p).is_err(), "{p}");
         assert_eq!((s.paint.clone(), node(&s, dst)), state, "{p}");
+    }
+}
+
+#[test]
+fn a_stop_sampled_with_empty_ids_recolors_the_default_gradient() {
+    let three = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]);
+    let two = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    let cyan = Color::from_hex("#00ffff").unwrap();
+    for stroke in [false, true] {
+        let default = |s: &Session| (if stroke { &s.paint.stroke } else { &s.paint.fill }).clone();
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "stops": three, "ids": [art.0]})).unwrap();
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "stops": two, "ids": []})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        let (art_before, Paint::Gradient(before)) = (node(&s, art), default(&s)) else { panic!("{stroke}: a default gradient") };
+        let state = s.paint.clone();
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 2, "stroke": stroke, "ids": []})).unwrap_err();
+        assert!(err.to_string().contains("no stop 2"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), (state, art_before.clone()), "{stroke}: an out-of-range stop changes nothing");
+        s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 1, "stroke": stroke, "ids": []})).unwrap();
+        let Paint::Gradient(after) = default(&s) else { panic!("{stroke}: the default is still a gradient") };
+        assert_eq!(after.gradient.stops.len(), before.gradient.stops.len(), "{stroke}: the default keeps its stops");
+        assert_eq!(after.gradient.stops[1].color, cyan, "{stroke}: the sampled stop");
+        assert_eq!(after.gradient.stops[0], before.gradient.stops[0], "{stroke}: the other stop");
+        assert_eq!(node(&s, art), art_before, "{stroke}: the selected object");
+    }
+}
+
+#[test]
+fn a_stop_sampled_with_empty_ids_survives_selection_inheritance() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "defaultsOnly": true})).unwrap();
+        let original = node(&s, art);
+        s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": []})).unwrap();
+        let paint = if stroke { &s.paint.stroke } else { &s.paint.fill };
+        let Paint::Gradient(gradient) = paint else { panic!("{stroke}: the default gradient survives appearance inheritance") };
+        assert_eq!(gradient.gradient.stops[0].color, Color::from_hex("#00ffff").unwrap());
+        assert_eq!(node(&s, art), original, "{stroke}: the selected paint stays the same");
+
+        let baseline = s.paint.clone();
+        s.begin_interaction("Sample Color").unwrap();
+        s.execute("paint.sampleColor", &json!({"color": "#ff00ff", "stop": 0, "stroke": stroke, "ids": []})).unwrap();
+        assert_ne!(s.paint, baseline);
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.paint, baseline, "{stroke}: cancel restores the default instead of inheriting the selection");
+        assert_eq!(node(&s, art), original);
+    }
+}
+
+#[test]
+fn a_default_stop_sample_preview_rejects_a_gradient_from_the_previous_preview() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0);
+    let original = (s.paint.clone(), node(&s, art));
+    let sample = json!({"color": "#00ffff", "stop": 0, "stroke": false, "ids": []});
+
+    s.begin_interaction("Sample Color").unwrap();
+    s.preview("paint.editGradient", &json!({"stroke": false, "kind": "linear", "ids": []})).unwrap();
+    assert!(matches!(s.paint.fill, Paint::Gradient(_)));
+    for _ in 0..2 {
+        let err = s.preview("paint.sampleColor", &sample).unwrap_err();
+        assert!(err.to_string().contains("the default paint is not a gradient"), "{err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), original);
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.paint.clone(), node(&s, art)), original);
+}
+
+#[test]
+fn a_default_stop_sample_preview_keeps_the_baseline_gradient() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear", "stops": stops, "defaultsOnly": true})).unwrap();
+    let original = (s.paint.clone(), node(&s, art));
+    let Paint::Gradient(baseline) = &original.0.fill else { panic!("a default gradient") };
+    let sample = json!({"color": "#00ffff", "stop": 1, "stroke": false, "ids": []});
+
+    s.begin_interaction("Sample Color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#808080", "ids": []})).unwrap();
+    let solid = s.paint.fill.clone();
+    assert!(solid.color().is_some());
+    s.preview("paint.setStroke", &json!({"color": "#ff00ff", "ids": []})).unwrap();
+    assert_eq!(s.paint.fill, solid, "ordinary paint previews can build on each other");
+    assert_ne!(s.paint.stroke, original.0.stroke);
+    for _ in 0..2 {
+        s.preview("paint.sampleColor", &sample).unwrap();
+        let Paint::Gradient(gradient) = &s.paint.fill else { panic!("a previewed default gradient") };
+        assert_eq!(gradient.gradient.stops.len(), baseline.gradient.stops.len());
+        assert_eq!(gradient.gradient.stops[0], baseline.gradient.stops[0]);
+        assert_eq!(gradient.gradient.stops[1].color, Color::from_hex("#00ffff").unwrap());
+        assert_eq!(s.paint.stroke, original.0.stroke, "the sample starts from the original default paints");
+        assert_eq!(node(&s, art), original.1);
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.paint.clone(), node(&s, art)), original);
+}
+
+#[test]
+fn a_stop_sample_rejects_conflicting_default_targets() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0);
+    let state = (s.paint.clone(), node(&s, art));
+    for ids in [json!([]), json!([art.0])] {
+        let params = json!({"color": "#00ffff", "stop": 0, "defaultsOnly": true, "ids": ids});
+        let err = s.execute("paint.sampleColor", &params).unwrap_err();
+        assert!(err.to_string().ends_with("`defaultsOnly` cannot be combined with `ids`"), "{err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state);
+    }
+}
+
+#[test]
+fn a_rejected_stop_sample_names_the_paint_it_read() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "ids": [art.0]})).unwrap();
+        let solid = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        s.execute(solid, &json!({"color": "#808080", "ids": []})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        let state = (s.paint.clone(), node(&s, art));
+        for mut params in [json!({"defaultsOnly": true}), json!({"ids": []})] {
+            params["color"] = json!("#00ffff");
+            params["stop"] = json!(0);
+            params["stroke"] = json!(stroke);
+            let err = s.execute("paint.sampleColor", &params).unwrap_err();
+            assert!(err.to_string().contains("the default paint is not a gradient"), "{params}: {err}");
+            assert_eq!((s.paint.clone(), node(&s, art)), state, "{params}: a solid default changes nothing");
+        }
+
+        let add = if stroke { "appearance.addStroke" } else { "appearance.addFill" };
+        s.execute(add, &json!({"ids": [art.0]})).unwrap();
+        s.execute(solid, &json!({"color": "#808080", "ids": [art.0]})).unwrap();
+        let stack = node(&s, art).appearance;
+        assert!(stack.items.iter().any(|row| row.is_fill() != stroke && matches!(row.paint(), Paint::Gradient(_))));
+        s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "ids": []})).unwrap();
+        let state = (s.paint.clone(), node(&s, art));
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke})).unwrap_err();
+        assert!(err.to_string().contains("the paint behind the proxy is not a gradient"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: a solid proxy paint changes nothing");
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": [art.0]})).unwrap_err();
+        assert!(err.to_string().contains("the paint of the first object targeted by `ids` is not a gradient"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: a solid named paint changes nothing");
+    }
+}
+
+#[test]
+fn a_stop_sampled_with_named_ids_requires_a_paintable_object() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let art = rect(&mut s, 10.0);
+        let layer = id_of(s.execute("layer.new", &json!({})).unwrap());
+        s.execute("paint.editGradient", &json!({"stroke": stroke, "kind": "linear", "ids": [art.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        let state = (s.paint.clone(), node(&s, art));
+        let err = s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": [layer.0]})).unwrap_err();
+        assert!(err.to_string().contains("no paintable objects in `ids`"), "{stroke}: {err}");
+        assert_eq!((s.paint.clone(), node(&s, art)), state, "{stroke}: the empty layer supplies no paint");
+
+        s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0, "stroke": stroke, "ids": [layer.0, art.0]})).unwrap();
+        let art = node(&s, art);
+        let paint = if stroke { art.appearance.stroke_paint() } else { art.appearance.fill_paint() };
+        let Paint::Gradient(gradient) = paint else { panic!("{stroke}: the object has a gradient") };
+        assert_eq!(gradient.gradient.stops[0].color, Color::from_hex("#00ffff").unwrap());
     }
 }
 
@@ -685,13 +1028,23 @@ fn picked_mesh_points_take_the_eyedropper_sample() {
     assert_eq!(undo_len(&s), undo + 1, "one undo step for every picked point");
     assert_eq!(node(&s, m).appearance, appearance);
     assert_eq!(node(&s, red).appearance.fill_paint().color(), Some(r));
+    // A color from the screen is meant for the same points, while a tool that has them is active.
+    let target = s.tool_screen_sample(v).unwrap();
+    let params = Some(json!({"stroke": false, "ids": [m.0]}));
+    assert_eq!(s.screen_sample_params(&target), params);
     // Back in the Mesh tool the two points are still picked: a fill color recolors just them.
     s.select_tool("mesh", v).unwrap();
+    assert_eq!(s.screen_sample_params(&target), params);
+    pick(&mut s, "mesh", 3, false);
+    assert_eq!(s.screen_sample_params(&target), None, "one of the two points is no longer picked");
+    pick(&mut s, "mesh", 1, true);
+    assert_eq!(s.screen_sample_params(&target), params, "the same points in another order");
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     let b = Color::rgb8(0, 0, 255);
     assert_eq!(colors(&s), [teal, b, white, b], "the picks go back to the Mesh tool");
     // Without picked points a click on an image samples into the whole selected mesh as before.
     s.select_tool("selection", v).unwrap();
+    assert_eq!(s.screen_sample_params(&target), None, "the color would fill the whole mesh");
     s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
     click(&mut s, 450.0, 50.0, Mods::default());
     assert_eq!(colors(&s), [teal, b, white, b], "the points keep their colors");
@@ -1269,7 +1622,7 @@ fn eyedropper_shift_color_preserves_other_characters_and_clears_on_deselect() {
     assert_eq!(t.runs[2].style, before.first_style());
     assert_eq!(t.runs[1].style.fill.color().unwrap().to_hex(), "#00ff00");
     assert_eq!(t.runs[1].style.size, before.first_style().size);
-    assert!(s.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Highlight { .. })), "the highlighted range remains visible");
+    assert!(s.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::TextSelection { .. })), "the highlighted range remains visible");
     s.execute("select.none", &json!({})).unwrap();
     assert!(s.tool_options().get("editing").is_none_or(Value::is_null));
     s.execute("select.set", &json!({"ids": [dst.0]})).unwrap();
@@ -1279,6 +1632,68 @@ fn eyedropper_shift_color_preserves_other_characters_and_clears_on_deselect() {
         t.runs.iter().all(|r| r.style.fill.color().unwrap().to_hex() == "#00ff00"),
         "after deselecting, ordinary object sampling styles the whole object"
     );
+}
+
+/// A screen color meant for highlighted characters goes to them or to nothing: once another tool drops the highlight,
+/// it would fill the whole type object.
+#[test]
+fn a_screen_color_for_highlighted_characters_does_not_fill_the_whole_type() {
+    let mut s = session();
+    s.prefs.placeholder_text = false;
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 20.0, 300.0), view).unwrap();
+    }
+    s.tool_text("MAMA NA KAZI", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    s.select_tool("eyedropper", view).unwrap();
+    let target = s.tool_screen_sample(view).unwrap();
+    assert_eq!(s.screen_sample_params(&target), Some(json!({"stroke": false})));
+    s.select_tool("selection", view).unwrap();
+    assert_eq!(s.screen_sample_params(&target), None);
+}
+
+/// A screen color meant for picked mesh points is dropped when their mesh was deselected or locked before it arrived,
+/// though the Eyedropper keeps the picks.
+#[test]
+fn a_screen_color_for_picked_mesh_points_needs_their_mesh_selected() {
+    let mut s = session();
+    let m = rect(&mut s, 10.0);
+    s.execute("object.mesh.create", &json!({"ids": [m.0], "rows": 1, "cols": 1})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("eyedropper", view).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 1}]));
+    let target = s.tool_screen_sample(view).unwrap();
+    let params = Some(json!({"stroke": false, "ids": [m.0]}));
+    assert_eq!(s.screen_sample_params(&target), params);
+    s.active_mut().unwrap().selection.set([]);
+    assert_eq!(s.tool_options()["meshPoints"], json!([{"id": m.0, "index": 1}]), "the pick stays");
+    assert_eq!(s.screen_sample_params(&target), None, "deselected");
+    s.active_mut().unwrap().selection.set([m]);
+    assert_eq!(s.screen_sample_params(&target), params);
+    std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(m).unwrap().locked = true;
+    assert_eq!(s.screen_sample_params(&target), None, "locked");
+}
+
+/// A screen color goes to the selection even when a tool that paints with the chosen color is active when it arrives.
+#[test]
+fn a_screen_color_goes_to_the_selection_while_the_live_paint_bucket_is_active() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    let view = ViewInfo::default();
+    s.select_tool("eyedropper", view).unwrap();
+    let target = s.tool_screen_sample(view).unwrap();
+    s.select_tool("livePaintBucket", view).unwrap();
+    assert!(s.tool_paints(false));
+    let mut params = s.screen_sample_params(&target).unwrap();
+    params["color"] = json!("#123456");
+    s.execute("paint.sampleColor", &params).unwrap();
+    assert_eq!(node(&s, r).appearance.fill_paint().color(), Some(Color::rgb8(0x12, 0x34, 0x56)));
+    // With nothing selected it changes only the default.
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.screen_sample_params(&target), Some(json!({"stroke": false})));
 }
 
 /// A red-filled source rectangle, and selected type with a blue object fill above its black characters.
@@ -1382,6 +1797,422 @@ fn type_with_a_fill_row_gives_its_characters_stroke_as_a_source() {
     assert_eq!(n.appearance.stroke().unwrap().paint.color().unwrap().to_hex(), "#00ff00");
 }
 
+/// Point type at (`x`, 300) with characters of color `fill`, `below` rows under its characters and `above` rows over
+/// them, each row a fill or, with a width, a stroke.
+fn type_with_rows(s: &mut Session, x: f64, fill: &str, below: &[(&str, Option<f64>)], above: &[(&str, Option<f64>)]) -> NodeId {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+    let id = id_of(s.execute("text.create", &json!({"x": x, "y": 300, "text": "Type"})).unwrap());
+    s.execute("paint.setFill", &json!({"color": fill})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let row = |&(hex, width): &(&str, Option<f64>)| {
+        let paint = Paint::solid(Color::from_hex(hex).unwrap());
+        match width {
+            Some(w) => AppearanceItem::Stroke(StrokeLayer::new(paint, w)),
+            None => AppearanceItem::Fill(FillLayer::new(paint)),
+        }
+    };
+    let rows: Vec<AppearanceItem> = below.iter().chain(above).map(row).collect();
+    s.edit("Rows", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.items = rows;
+        n.appearance.set_contents_at(below.len());
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+/// The colors of the rows below and above the characters of type, from the bottom up.
+fn rows_around(n: &Node) -> (Vec<String>, Vec<String>) {
+    let (below, above) = n.appearance.split_contents();
+    let hex = |rows: &[vectorcraft_doc::AppearanceItem]| rows.iter().map(|it| it.paint().color().unwrap().to_hex()).collect();
+    (hex(below), hex(above))
+}
+
+/// A copy from type with a white stroke behind red characters keeps the stroke behind them, on plain type and on type
+/// with rows, given by `ids` (a drop of the Appearance panel's thumbnail) or selected (#14345).
+#[test]
+fn type_gives_other_type_its_stroke_behind_the_characters() {
+    for (rows, by_ids) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+        let own: &[(&str, Option<f64>)] = if rows { &[("#0000ff", None)] } else { &[] };
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[], own);
+        let (before, undo) = (node(&s, dst), undo_len(&s));
+        let pick = if by_ids { json!({"source": src.0, "ids": [dst.0]}) } else { json!({"source": src.0}) };
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        let n = node(&s, dst);
+        assert_eq!(rows_around(&n), (vec!["#ffffff".into()], vec![]), "rows: {rows}, by ids: {by_ids}");
+        assert_eq!(n.appearance.stroke_width(), 5.0);
+        assert_eq!(character_fill(&n), "#ff0000");
+        let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+        assert!(t.runs[0].style.stroke.is_none(), "the row's stroke stays off the characters");
+        assert_eq!(undo_len(&s), undo + 1, "one undo step");
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        assert_eq!(undo_len(&s), undo + 1, "the same copy again changes nothing");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, dst), before);
+    }
+}
+
+/// Every row of type goes to other type on its side of the characters, with the object's effects.
+#[test]
+fn type_gives_other_type_every_row_and_effect() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(9.0)), ("#00ff00", Some(5.0))], &[("#0000ff", None)]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [src.0]})).unwrap();
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let (from, to) = (node(&s, src), node(&s, dst));
+    assert_eq!(rows_around(&to), (vec!["#ffffff".into(), "#00ff00".into()], vec!["#0000ff".into()]));
+    assert_eq!(to.appearance.effects.len(), 1);
+    assert_eq!(to.appearance, from.appearance);
+    assert_eq!(character_fill(&to), "#ff0000");
+}
+
+/// Undo of a copy that gave plain type its first row leaves no active row behind for the next copy to write.
+#[test]
+fn undo_of_a_copied_type_row_clears_the_active_row() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(node(&s, dst).appearance.items.is_empty());
+    assert!(s.active_appearance_item.is_none());
+}
+
+/// Plain type clears the rows and effects of the type it is copied to, whose characters take its paints.
+#[test]
+fn plain_type_clears_the_rows_of_other_type() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[], &[]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#ffffff", Some(5.0))], &[("#0000ff", None)]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [dst.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!(rows_around(&n), (vec![], vec![]));
+    assert!(n.appearance.effects.is_empty());
+    assert_eq!(character_fill(&n), "#ff0000");
+}
+
+/// Alt-click gives the clicked type the rows of the selected type, or with nothing selected those of the type picked up
+/// last, on their side of the characters.
+#[test]
+fn a_reverse_copy_and_the_remembered_type_keep_the_stroke_behind_the_characters() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let [first, second] = [10.0, 150.0].map(|x| type_with_rows(&mut s, x, "#000000", &[], &[]));
+    s.execute("select.set", &json!({"ids": [src.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": first.0, "reverse": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": second.0, "reverse": true})).unwrap();
+    for id in [first, second] {
+        let n = node(&s, id);
+        assert_eq!(rows_around(&n), (vec!["#ffffff".into()], vec![]));
+        assert_eq!(character_fill(&n), "#ff0000");
+    }
+}
+
+/// Shift+Alt-click adds each row of type on its side of the other type's characters, the characters' fill on top of
+/// them, and the active row stays the same row.
+#[test]
+fn an_appended_type_row_keeps_its_side_of_the_characters() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[("#00ff00", Some(1.0))]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#777777", Some(9.0))], &[("#0000ff", None)]);
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "append": true})).unwrap();
+    let n = node(&s, dst);
+    let (below, above) = rows_around(&n);
+    assert_eq!(below, ["#777777", "#ffffff"]);
+    assert_eq!(above, ["#0000ff", "#ff0000", "#00ff00"]);
+    assert_eq!(character_fill(&n), "#000000", "the characters keep their fill");
+    assert_eq!(s.appearance_item(), Some(2), "the blue fill moved up over the added stroke");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(1));
+    // A row below the characters stays where it is.
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "append": true})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+}
+
+/// Rows appended while a preview is open are dropped with it, and the active row goes back to the row it was, also when
+/// another preview replaces the open one. A row chosen after the append stays the active one.
+#[test]
+fn canceling_a_preview_puts_back_the_row_an_append_moved() {
+    for (previewed, replaced, chosen) in
+        [(false, false, None), (true, false, None), (true, true, None), (true, false, Some(0)), (true, true, Some(0))]
+    {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#777777", Some(9.0))], &[("#0000ff", None)]);
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        let before = node(&s, dst);
+        s.begin_interaction("Move").unwrap();
+        if previewed {
+            s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        }
+        let append = json!({"source": src.0, "append": true});
+        s.execute("appearance.copyFrom", &append).unwrap();
+        assert_eq!(s.appearance_item(), Some(2));
+        s.execute("appearance.copyFrom", &append).unwrap();
+        assert_eq!(s.appearance_item(), Some(3));
+        if let Some(index) = chosen {
+            s.execute("appearance.setActiveItem", &json!({"index": index})).unwrap();
+        }
+        let row = chosen.or(Some(1));
+        if replaced {
+            s.preview("object.move", &json!({"dx": 9, "dy": 0})).unwrap();
+            assert_eq!(s.appearance_item(), row, "chosen: {chosen:?}");
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(s.appearance_item(), row, "previewed: {previewed}, replaced: {replaced}, chosen: {chosen:?}");
+    }
+}
+
+/// Canceling a scope that joined an undo group drops the rows appended in it. Rows appended in the open preview before
+/// the scope stay, and the active row stays the same row, also when the scope canceled the preview. A row chosen in the
+/// scope stays the active one.
+#[test]
+fn canceling_a_joined_scope_keeps_the_row_an_earlier_append_moved() {
+    let cases = [
+        (false, "append", 1),
+        (true, "append", 2),
+        (true, "cancel the preview", 2),
+        (true, "cancel the preview, begin another", 2),
+        (true, "choose a row", 0),
+        (true, "choose a row", 1),
+    ];
+    for (earlier, step, row) in cases {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#777777", Some(9.0))], &[("#0000ff", None)]);
+        let append = json!({"source": src.0, "append": true});
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        s.begin_undo_group();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.begin_interaction("Move").unwrap();
+        if earlier {
+            s.execute("appearance.copyFrom", &append).unwrap();
+        }
+        let before = node(&s, dst);
+        let scope = s.begin_undo_scope().unwrap();
+        if step == "choose a row" {
+            s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+        }
+        s.execute("appearance.copyFrom", &append).unwrap();
+        assert_ne!(node(&s, dst), before, "earlier append: {earlier}, {step}");
+        if step.starts_with("cancel the preview") {
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.appearance_item(), Some(1));
+        }
+        if step.ends_with("begin another") {
+            s.begin_interaction("Move").unwrap();
+        }
+        s.end_undo_scope(scope, true);
+        assert_eq!(node(&s, dst), before, "earlier append: {earlier}, {step}");
+        assert_eq!(s.appearance_item(), Some(row), "earlier append: {earlier}, {step}");
+        s.end_undo_group(false);
+    }
+}
+
+/// An append with only stroke color picked up leaves out the characters' fill and keeps the strokes' sides, and brings
+/// the effect of type without rows.
+#[test]
+fn an_append_from_type_adds_only_the_picked_kinds_and_its_effects() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let plain = type_with_rows(&mut s, 400.0, "#ff0000", &[], &[]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [plain.0]})).unwrap();
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    let strokes = json!({"appearance": {"fill": false}});
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "append": true, "pickUp": strokes})).unwrap();
+    assert_eq!(rows_around(&node(&s, dst)), (vec!["#ffffff".into()], vec![]));
+    s.execute("appearance.copyFrom", &json!({"source": plain.0, "append": true, "pickUp": strokes})).unwrap();
+    assert_eq!(node(&s, dst).appearance.effects.len(), 1);
+}
+
+/// A pick of some attributes from type, and a pick onto a path, take the rows as before: no Characters row goes to a path.
+#[test]
+fn a_path_takes_the_rows_of_type_without_a_characters_row() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+    let dst = rect(&mut s, 10.0);
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!((fill_hex(&n, None), n.appearance.stroke_width()), ("#ff0000".into(), 5.0));
+    assert_eq!(n.appearance.contents_index, None);
+    // A group's Contents row does not go to a path either.
+    let a = rect(&mut s, 400.0);
+    let b = rect(&mut s, 470.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = id_of(s.execute("object.group", &json!({})).unwrap());
+    let stack = node(&s, src).appearance.clone();
+    s.edit("Rows", |d, _| {
+        d.node_mut(group).unwrap().appearance = stack;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": group.0, "ids": [dst.0]})).unwrap();
+    let n = node(&s, dst);
+    assert_eq!((n.appearance.items.len(), n.appearance.contents_index), (1, None));
+}
+
+/// Placed gradients of type land at the same place relative to the type they are copied to.
+#[test]
+fn a_copied_type_row_places_its_gradient_on_the_new_type() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", None)], &[]);
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+    let start = |n: &Node| match &n.appearance.fill_at(Some(0)).unwrap().paint {
+        Paint::Gradient(g) => g.geom.as_ref().unwrap().start - n.geometric_bounds().unwrap().origin(),
+        _ => panic!("not a gradient"),
+    };
+    s.execute("paint.setFill", &json!({"ids": [src.0], "item": 0, "gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [src.0], "item": 0, "start": [305, 295], "end": [320, 295]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    let (from, to) = (start(&node(&s, src)), start(&node(&s, dst)));
+    assert!((from - to).hypot() < 1e-6, "{from:?} and {to:?}");
+}
+
+/// Where the gradient on the first characters of type starts, as fractions of the width and height of the text's box.
+fn character_gradient_start(n: &Node) -> (f64, f64) {
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("not a gradient") };
+    let (start, b) = (g.geom.as_ref().unwrap().start, t.local_bounds());
+    ((start.x - b.x0) / b.width(), (start.y - b.y0) / b.height())
+}
+
+/// A placed gradient on the characters lands on the box the type has with the copied size and alignment, for a whole copy
+/// from type with and without rows, a copy of some attributes, one of the paragraph attributes only and one onto
+/// highlighted characters.
+#[test]
+fn a_copied_character_gradient_is_placed_on_the_resized_type() {
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+
+    let rows = [("#0000ff", None), ("#ffffff", Some(5.0))];
+    let cases = [
+        ("whole", &rows[..0], json!({}), false, 72.0),
+        ("with rows", &rows[..], json!({}), false, 72.0),
+        ("fill only", &rows[..0], json!({"appearance": {"stroke": false}}), false, 72.0),
+        ("paragraph", &rows[..0], json!({"character": false}), false, 12.0),
+        ("highlighted", &rows[..0], json!({}), true, 72.0),
+    ];
+    for (case, rows, options, highlighted, size) in cases {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 500.0, "#ff0000", rows, &[]);
+        s.execute("text.setStyle", &json!({"size": 72, "justify": "right"})).unwrap();
+        s.edit("Gradient", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(src).unwrap().kind else { panic!("not type") };
+            let b = t.local_bounds();
+            let at = |x: f64| Point::new(b.x0 + b.width() * x, b.y0 + b.height() * 0.5);
+            let mut g = GradientPaint::new(Gradient::default());
+            g.geom = Some(GradientGeom { start: at(0.25), end: at(0.75), aspect: 1.0, focal: None });
+            t.runs[0].style.fill = Paint::Gradient(Box::new(g));
+            Ok(())
+        })
+        .unwrap();
+        let dst = type_with_rows(&mut s, 200.0, "#000000", &[], &[]);
+        s.execute("text.setStyle", &json!({"size": 12, "justify": "left"})).unwrap();
+        let mut pick = json!({"source": src.0, "pickUp": options});
+        if highlighted {
+            s.select_tool("type", ViewInfo::default()).unwrap();
+            s.set_tool_option("textSelection", &json!({"id": dst.0, "start": 0, "end": 4}));
+            s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+        } else {
+            pick["ids"] = json!([dst.0]);
+        }
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        let NodeKind::Text(t) = &node(&s, dst).kind else { panic!("not type") };
+        assert_eq!((t.first_style().size, t.para.justify), (size, Justify::Right), "{case}");
+        let (x, y) = character_gradient_start(&node(&s, dst));
+        assert!((x - 0.25).abs() < 1e-6 && (y - 0.5).abs() < 1e-6, "{case}: ({x}, {y})");
+        let undo = undo_len(&s);
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        assert_eq!(undo_len(&s), undo, "{case}: the same copy again changes nothing");
+    }
+}
+
+/// Type without rows gives its object effects to other type, and none to a path, by a whole copy and by an append.
+#[test]
+fn type_without_rows_gives_its_effects_to_type_only() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[], &[]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [src.0]})).unwrap();
+    for append in [false, true] {
+        let path = rect(&mut s, 10.0);
+        let typed = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [path.0, typed.0], "append": append})).unwrap();
+        assert!(node(&s, path).appearance.effects.is_empty(), "path, append {append}");
+        assert_eq!(node(&s, typed).appearance.effects.len(), 1, "type, append {append}");
+    }
+}
+
+/// Give object `id` an SVG filter whose user space starts at (290, 280) in the document.
+fn add_svg_filter(s: &mut Session, id: NodeId) {
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let filter = Effect { id: Appearance::SVG_FILTER.into(), params: json!({"origin": [290.0, 280.0]}), visible: true };
+    s.edit("Filter", |d, _| {
+        d.node_mut(id).unwrap().appearance.effects.push(filter);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Where the user space of the SVG filter on `n` starts, from the top left corner of its bounds.
+fn svg_filter_start(n: &Node) -> craft_geom::Vec2 {
+    let origin = &n.appearance.effects[0].params["origin"];
+    Point::new(origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()) - n.geometric_bounds().unwrap().origin()
+}
+
+/// An SVG filter on a Live Paint group is measured from the group's corner, not from that of the face it is picked up with.
+#[test]
+fn the_svg_filter_of_a_live_paint_group_starts_at_the_same_place_on_the_new_object() {
+    let mut s = session();
+    // No face of the two crossing squares starts at the group's top left corner, (10, 10).
+    let ids = [(10, 40), (40, 10)]
+        .map(|(x, y)| id_of(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 50, "height": 50})).unwrap()))
+        .map(|id| id.0);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let group = id_of(s.execute("livePaint.make", &json!({})).unwrap());
+    add_svg_filter(&mut s, group);
+    let dst = rect(&mut s, 300.0);
+    s.execute("appearance.copyFrom", &json!({"source": group.0, "ids": [dst.0]})).unwrap();
+    let (from, to) = (svg_filter_start(&node(&s, group)), svg_filter_start(&node(&s, dst)));
+    assert!((from - to).hypot() < 1e-6, "{from:?} and {to:?}");
+}
+
+/// An SVG filter's user space moves with the effect to the object it is copied to, by a whole copy, an append and a
+/// transfer.
+#[test]
+fn a_copied_svg_filter_starts_at_the_same_place_on_the_new_object() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[], &[]);
+    add_svg_filter(&mut s, src);
+    let start = svg_filter_start;
+    let from = start(&node(&s, src));
+    for (command, key, append) in
+        [("appearance.copyFrom", "ids", false), ("appearance.copyFrom", "ids", true), ("appearance.transfer", "target", false)]
+    {
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+        let mut p = json!({"source": src.0});
+        if key == "ids" {
+            (p["ids"], p["append"]) = (json!([dst.0]), json!(append));
+        } else {
+            (p["target"], p["copy"]) = (json!(dst.0), json!(true));
+        }
+        s.execute(command, &p).unwrap();
+        let to = start(&node(&s, dst));
+        assert!((from - to).hypot() < 1e-6, "{command}, append {append}: {from:?} and {to:?}");
+    }
+}
+
 /// A pick onto `ids` writes the topmost rows, whichever row is active, and an `item` param does not change that.
 #[test]
 fn a_pick_onto_ids_writes_the_top_fill_whichever_row_is_active() {
@@ -1393,6 +2224,7 @@ fn a_pick_onto_ids_writes_the_top_fill_whichever_row_is_active() {
     s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
     s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    // test-lint: allow unlisted-param the command has no `item`, and one given changes nothing
     s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "item": 1})).unwrap();
     let n = node(&s, dst);
     assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#00ff00".into(), "#ff0000".into()));
@@ -1410,7 +2242,7 @@ fn a_pick_onto_a_path_writes_its_active_fill_row() {
     s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
     s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
-    // The command has no `item` param: a stroke row named there changes nothing.
+    // test-lint: allow unlisted-param the command has no `item`: a stroke row named there changes nothing
     s.execute("appearance.copyFrom", &json!({"source": src.0, "item": 1})).unwrap();
     let n = node(&s, dst);
     assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#ff0000".into(), "#00ff00".into()));

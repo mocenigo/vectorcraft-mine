@@ -12,10 +12,133 @@ use crate::reshape::{DRESSED, HELD_PEAK, PLUGIN_RUNS};
 
 /// Installs live-effect plug-in `id`, which paints what it returns, replacing one with the same id:
 /// its effect returns `output` whatever it is given.
-fn install_painting(id: &str, output: &serde_json::Value) {
+pub(super) fn install_painting(id: &str, output: &serde_json::Value) {
     let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
     let module = wat::parse_str(tpl::returning(&manifest, &output.to_string())).unwrap();
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+}
+
+/// Without a document, a painted effect whose pieces name a swatch is left to the evaluation that
+/// has one, and one whose result is refused is incomplete.
+#[test]
+fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut named = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    named["swatch"] = json!("Ink");
+    for (id, output, whole) in [
+        ("test.effects.nodoc.named", json!({"objects": [{"path": square, "fills": [named]}]}), true),
+        ("test.effects.nodoc.refused", json!({"objects": "none"}), false),
+    ] {
+        install_painting(id, &output);
+        let effects = [Effect { id: format!("plugin.{id}"), params: json!({}), visible: true }];
+        let drawn = crate::try_whole_effects(|| crate::apply_geometry(&effects, &square, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        assert_eq!(drawn, if whole { Ok(square.clone()) } else { Err(crate::IncompleteEffect) }, "{id}");
+        vectorcraft_plugins::registry::remove(id);
+    }
+}
+
+/// A group's painting plug-in leaves an image with an effect of its own, the frame it is drawn in and
+/// the shape its fill paints as they are, and paints the paths beside it.
+#[test]
+fn a_groups_painted_effect_leaves_the_frame_of_an_image_with_its_own_effect() {
+    let id = "test.effects.imageframe";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let ink = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [ink]}]}));
+    let pixels = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(pixels)));
+    // A fill that paints a 30 pt rectangle around the image, which is not clipped.
+    let mut filled = image.clone();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects = vec![Effect { id: "convertToShape.rectangle".into(), params: json!({"extraW": 20, "extraH": 20}), visible: true }];
+    filled.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+    image.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": -2}), visible: true });
+    let path = Node::path(NodeId(2), shapes::rectangle(Rect::new(30.0, 0.0, 35.0, 5.0)), Appearance::default());
+    let mut masked = image.clone();
+    masked.extras_mut().mask =
+        Some(Box::new(vectorcraft_doc::OpacityMask { art: path.clone().into(), clip: true, invert: false, linked: true, disabled: false }));
+    // The path beside an image with a linked mask is painted as well.
+    for (image, drawn) in [(image, (6.0, true)), (masked, (6.0, true)), (filled, (30.0, false))] {
+        let mut g = Node::group(NodeId(10), vec![image.into(), path.clone().into()]);
+        g.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+        let art = crate::group::evaluate_container(Some(&vectorcraft_doc::Document::new(100.0, 100.0)), &g).unwrap();
+        // The width of every path, with whether it clips.
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if let NodeKind::Path { path, clipping, .. } = &c.kind {
+                paths.push((path.bounds().unwrap().width().round(), *clipping));
+            }
+        });
+        assert_eq!(paths, [drawn, (20.0, false)]);
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A group's painting plug-in paints the paths of a symbol instance with an effect of its own. It
+/// leaves an instance with a linked mask as its own effect draws it, 25 pt wide, and still paints the
+/// path beside it.
+#[test]
+fn a_groups_painted_effect_leaves_a_masked_symbol_instance_with_its_own_effect() {
+    let id = "test.effects.instancemask";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let ink = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [ink]}]}));
+    let path = Node::path(NodeId(2), shapes::rectangle(Rect::new(30.0, 0.0, 35.0, 5.0)), Appearance::default());
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: path.clone().into() });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true });
+    let mut masked = instance.clone();
+    masked.extras_mut().mask =
+        Some(Box::new(vectorcraft_doc::OpacityMask { art: path.clone().into(), clip: true, invert: false, linked: true, disabled: false }));
+    // The path of the symbol has no paint of its own.
+    for (member, own) in [(instance, (20.0, true)), (masked, (25.0, false))] {
+        let mut g = Node::group(NodeId(10), vec![member.into(), path.clone().into()]);
+        g.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+        let art = crate::group::evaluate_container(Some(&doc), &g).unwrap();
+        // The width of every path, with whether it is painted.
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                paths.push((path.bounds().unwrap().width().round(), c.appearance.has_drawn_fill()));
+            }
+        });
+        assert_eq!(paths, [own, (20.0, true)]);
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// The shape of a piece that a plug-in on a group's own fill returns is given at the piece's opacity
+/// times the fill's and in the piece's blending mode, as it is drawn.
+#[test]
+fn a_piece_of_a_groups_own_fill_is_given_with_its_own_look() {
+    let id = "test.effects.look.groupfill";
+    let piece = json!({"path": shapes::rectangle(Rect::new(120.0, 40.0, 140.0, 60.0)), "opacity": 0.5, "blend": "Multiply"});
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+    );
+    let module = wat::parse_str(tpl::returning(&manifest, &json!({ "objects": [piece] }).to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    let mut group = Node::group(NodeId(9), vec![std::sync::Arc::new(member)]);
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+    fill.opacity = 0.8;
+    fill.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+    group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+    let painted = crate::image_paint(None, &group);
+    vectorcraft_plugins::registry::remove(id);
+    let [(path, _, item)] = painted.as_slice() else { panic!("one piece: {painted:?}") };
+    assert_eq!(craft_geom::Shape::bounding_box(path), Rect::new(120.0, 40.0, 140.0, 60.0));
+    assert!((item.opacity() - 0.4).abs() < 1e-6, "{}", item.opacity());
+    assert_eq!(item.blend(), vectorcraft_color::BlendMode::Multiply);
 }
 
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
@@ -131,7 +254,8 @@ type PaintedPath = (Option<Rect>, Vec<Paint>);
 /// The paths of the art a painted effect `name` that returns `square` with eight fills makes, each
 /// path with its paints, when a later effect returns `first` on the first fill and `rest` on the
 /// others, painting what it returns when `paints`; and the eight paints. Checks that the plug-in
-/// results kept from one fill to the next never cost more than the effects' budget together.
+/// results kept from one fill to the next never cost more than the effects' budget together, and
+/// that an evaluation of whole effects fails exactly when a fill stays on `square`.
 fn eight_fills_then(name: &str, square: &PathData, paints: bool, results: (&PathData, &PathData)) -> (Vec<PaintedPath>, Vec<Paint>) {
     let (paths, colors, _) = fills_then(name, 8, square, paints, results);
     (paths, colors)
@@ -170,6 +294,9 @@ fn fills_then(name: &str, n: u8, square: &PathData, paints: bool, (first, rest):
     });
     let peak = HELD_PEAK.with(std::cell::Cell::get);
     assert!(Budget::EFFECTS.fits(peak), "the results kept cost {peak:?}");
+    let whole = crate::try_whole_effects(|| reshape(None, &n, None)).is_ok();
+    let left = paths.iter().any(|(bounds, _)| *bounds == square.bounds());
+    assert_eq!(whole, !left, "a fill left on the square is an effect left incomplete");
     (paths, colors, runs)
 }
 
@@ -263,6 +390,7 @@ fn a_built_in_result_on_the_path_before_it_is_taken_near_the_budget() {
     });
     // One path, scaled about a reference point of the piece's own, painted by both strokes.
     assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(crate::try_whole_effects(|| reshape(None, &n, None)).is_ok(), "the second stroke's first result, with no room, is not used");
     let (bounds, paints) = &paths[0];
     assert_eq!(paints, &colors.to_vec());
     let height = |b: Option<Rect>| b.map_or(0.0, |b| b.height());
@@ -304,8 +432,16 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("adjust.curves", json!({"points": [[0, 255], [255, 0]]})),
         ("adjust.curves", json!({"points": "0,0; 64,32  255,255"})),
         ("distort.transform", json!({"copies": 2, "reference": 0.0})),
+        ("texture.mosaicTiles", json!({"_scaled": {"tileSize": 120, "groutWidth": 0.5}})),
     ] {
         assert_eq!(check(&e(id, params.clone()), false), Ok(()), "{id} {params}");
+    }
+    // A stored texture frame has an inverse.
+    for id in crate::pixel::TEXTURE_BASIS_EFFECTS {
+        assert_eq!(check(&e(id, json!({"_textureBasis": [0, 1, -1, 0]})), false), Ok(()), "{id}");
+        for basis in [json!([1, 2, 2, 4]), json!([1, 0, 1]), json!(null)] {
+            assert!(check(&e(id, json!({ "_textureBasis": basis })), false).is_err(), "{id} {basis}");
+        }
     }
     // Every effect's own defaults pass the check, so each documented range holds its default.
     for info in crate::effect_catalog().into_iter().filter(|i| !crate::is_three_d(i.id) && !crate::is_pathfinder(i.id)) {
@@ -373,6 +509,8 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("adjust.temperatureTint", json!({"tint": -101}), "tint"),
         ("stylize.dropShadow", json!({"mode": "not-a-mode"}), "mode"),
         ("stylize.innerGlow", json!({"mode": "???"}), "mode"),
+        ("texture.mosaicTiles", json!({"_scaled": 2}), "_scaled"),
+        ("texture.patchwork", json!({"_scaled": {"tileSize": 120}}), "_scaled"),
     ] {
         let why = check(&e(id, params.clone()), false).expect_err(&format!("{id} {params}"));
         assert!(why.contains(key), "{id} {params}: {why}");
@@ -460,6 +598,7 @@ fn many_heavy_pieces(on: HeavyOn) {
     // On a fill, the fill and the stroke are paths of their own.
     assert!(!bounds.is_empty() && bounds.iter().all(|b| *b == square.bounds()), "{on:?}: {bounds:?}");
     assert!(Budget::EFFECTS.fits(drawn), "{on:?}: the art costs {drawn:?}");
+    assert!(crate::try_whole_effects(|| reshape(None, &n, None)).is_err(), "{on:?}: the effect is left out");
     vectorcraft_plugins::registry::remove(&id);
     vectorcraft_plugins::registry::remove(&first);
 }

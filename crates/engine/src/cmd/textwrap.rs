@@ -5,12 +5,47 @@
 //! `TextObject::wrap` (text space); the layout engine subtracts them from each line's span.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeId, NodeKind, TextWrap};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
+
+/// Share the copy budget for stored-art writeback and automatic layer reflow
+/// across all roots and passes of one edit.
+pub(crate) struct WrapRefreshBudget(usize);
+
+impl WrapRefreshBudget {
+    pub(crate) fn new() -> Self {
+        Self(MAX_WRAP_WORK)
+    }
+
+    /// A budget with nothing left.
+    #[cfg(test)]
+    pub(crate) fn spent() -> Self {
+        Self(0)
+    }
+
+    pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
+        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, group);
+        self.charge(units, "Text Wrap: stored artwork exceeds the wrap work limit")?;
+        Ok(vectorcraft_doc::text::resolve_symbol_wrap(art, group, refresh_bounds))
+    }
+
+    pub(crate) fn refresh_layers(&mut self, before: &Document, doc: &mut Document) -> Result<()> {
+        let changed = vectorcraft_doc::text::resolve_wrap_bounded(before, doc, &mut self.0)
+            .ok_or_else(|| EngineError::Other("Text Wrap: layer refresh exceeds the wrap work limit".into()))?;
+        refresh_layout_bounds(doc, changed);
+        Ok(())
+    }
+
+    fn charge(&mut self, units: usize, message: &str) -> Result<()> {
+        self.0 = self.0.checked_sub(units).ok_or_else(|| EngineError::Other(message.into()))?;
+        Ok(())
+    }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -19,7 +54,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Text Wrap"],
             None,
-            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them; a selected type object with another selected object above it in its layer is the text to wrap, not a wrap object, and loses a wrap it had; offset -1000 to 1000 (a negative one lets the text that far into them); an offset outside that range or not a number, or an invert that is not true or false, is an error → {ids (the wrap objects), warning? (no area type lies below any of them)}",
+            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them; \
+             a selected type object with another selected object above it in its layer is the text to wrap, not a wrap object, and loses a wrap it had; \
+             offset -1000 to 1000 (a negative one lets the text that far into them); an offset outside that range or not a number, \
+             or an invert that is not true or false, is an error → {ids (the wrap objects), \
+             warning? (no area type lies below any of them, or the objects have no area for text to wrap around)}",
             has_selection,
             make
         ),
@@ -38,6 +77,9 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The warning Make gives when no area type lies below any of its wrap objects in their layer.
 pub const NO_AREA_TYPE_BELOW: &str = "Text Wrap: no area type lies below these objects in their layer, so no text wraps around them. Move the objects above the area type with Object › Arrange › Bring to Front. Point type does not wrap.";
+
+/// The warning Make gives when area type lies below the wrap objects but their outlines are empty.
+pub const NO_WRAP_AREA: &str = "Text Wrap: these objects have no area for text to wrap around.";
 
 /// The Offset a wrap object takes, in points.
 pub const TEXT_WRAP_OFFSET_RANGE: std::ops::RangeInclusive<f64> = -1000.0..=1000.0;
@@ -115,9 +157,10 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = json!({ "ids": objects.iter().map(|i| i.0).collect::<Vec<_>>() });
     let mut wraps = false;
-    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
+    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, &objects, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
     if !wraps {
-        out["warning"] = json!(NO_AREA_TYPE_BELOW);
+        let text_below = vectorcraft_doc::text::has_area_type_below(&s.doc()?.doc, &objects);
+        out["warning"] = json!(if text_below { NO_WRAP_AREA } else { NO_AREA_TYPE_BELOW });
     }
     Ok(out)
 }
@@ -178,9 +221,78 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "offset": w.offset, "invert": w.invert }))
 }
 
+/// Limit the anchors, subpaths and shapes copied into area type from a file's wrap objects, with the
+/// work of finding where the members of clipping paths overlap.
+pub(super) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
+
+/// A wrap object can contain type. Its saved outline may have been measured in a different
+/// font. Resolve it after the text and its inline graphics have their bounds for the first
+/// frame. Only a thread whose wrap changed should lose its saved split.
+pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static str> {
+    let units = vectorcraft_doc::text::wrap_copy_units(doc);
+    if units == 0 {
+        let has_saved_wrap = doc.layers.iter().any(|layer| {
+            let mut saved = false;
+            layer.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    saved |= matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) && !t.wrap.is_empty();
+                }
+            });
+            saved
+        });
+        if !has_saved_wrap {
+            return None;
+        }
+    }
+    if units > MAX_WRAP_WORK {
+        return Some("Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.");
+    }
+    let before = (!doc.text_threads.is_empty()).then(|| doc.clone());
+    let changed = vectorcraft_doc::text::resolve_wrap(None, doc);
+    if changed.is_empty() {
+        return None;
+    }
+    for id in changed {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            super::typecmd::refresh_bounds_for_first_frame(t);
+        }
+    }
+    if let Some(before) = before {
+        super::fileio::reflow_threads_keeping_file_fonts(&before, doc);
+    }
+    None
+}
+
+/// Whether the area type of `doc` has the shapes the wrap objects in `doc` give it, as large and in
+/// the same place but for the rounding of objects moved together. False for type copied without its
+/// wrap object or with one of another layer, and when there is nothing to resolve or too much of it.
+pub(crate) fn wrapped_as_stored(doc: &Document) -> bool {
+    if !(1..=MAX_WRAP_WORK).contains(&vectorcraft_doc::text::wrap_copy_units(doc)) {
+        return false;
+    }
+    let near = |a: Option<craft_geom::Rect>, b: Option<craft_geom::Rect>| match (a, b) {
+        (Some(a), Some(b)) => [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= 1e-6),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let mut resolved = doc.clone();
+    let changed = vectorcraft_doc::text::resolve_wrap(None, &mut resolved);
+    changed.into_iter().all(|id| match (doc.node(id).map(|n| &n.kind), resolved.node(id).map(|n| &n.kind)) {
+        (Some(NodeKind::Text(stored)), Some(NodeKind::Text(now))) => {
+            stored.wrap.len() == now.wrap.len()
+                && stored.wrap.iter().zip(&now.wrap).all(|(a, b)| a.wrap == b.wrap && near(a.path.bounds(), b.path.bounds()))
+        }
+        _ => false,
+    })
+}
+
 /// Re-resolve the wrap shapes of every area text object (called after each edit).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) {
-    for id in vectorcraft_doc::text::resolve_wrap(Some(before), doc) {
+    let changed = vectorcraft_doc::text::resolve_wrap(Some(before), doc);
+    refresh_layout_bounds(doc, changed);
+}
+
+fn refresh_layout_bounds(doc: &mut Document, changed: Vec<NodeId>) {
+    for id in changed {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             refresh_bounds(t);
         }
@@ -263,6 +375,104 @@ mod tests {
         s.execute("object.textWrap.make", &json!({})).unwrap();
         s.execute("object.arrange.sendToBack", &json!({})).unwrap();
         assert_eq!(lines(&s, t), plain);
+    }
+
+    /// Make Clipping Mask with a group on top clips to where the members overlap, and text wraps
+    /// around the clip group by that overlap: the lines beside it run on over the rest of each
+    /// member, and moving the clip group moves them.
+    #[test]
+    fn text_wraps_a_clip_group_by_where_its_clipping_members_overlap() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let mut rectangle = |x: i32, width: i32| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()
+        };
+        // The members cover the whole width of the frame and share x 200 to 250.
+        let (art, left, right) = (rectangle(0, 400), rectangle(0, 250), rectangle(200, 200));
+        s.execute("select.set", &json!({"ids": [left, right]})).unwrap();
+        let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+        let clip = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+        s.execute("object.textWrap.make", &json!({})).unwrap();
+        // The lines that start at the left edge of the frame and end 6 pt before `x`.
+        let up_to = |s: &Session, x: f64| lines(s, t).iter().filter(|l| l.0 < 1.0 && (l.1 - (x - 6.0)).abs() < 0.01).count();
+        assert!(up_to(&s, 200.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("object.move", &json!({"dx": 100, "dy": 0})).unwrap();
+        assert_eq!(up_to(&s, 200.0), 0);
+        assert!(up_to(&s, 300.0) >= 2, "{:?}", lines(&s, t));
+    }
+
+    /// Text Wrap on the clipping path itself goes around where its members overlap for as long as it
+    /// is the clipping path. After Release Clipping Mask it goes around the members again.
+    #[test]
+    fn text_wraps_a_clipping_path_with_its_own_options_by_the_overlap() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let mut rectangle = |x: i32, width: i32| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()
+        };
+        // The members cover x 100 to 400 and share x 200 to 250.
+        let (art, left, right) = (rectangle(0, 400), rectangle(100, 150), rectangle(200, 200));
+        s.execute("select.set", &json!({"ids": [left, right]})).unwrap();
+        let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [mask]})).unwrap();
+        // The lines that start at the left edge of the frame and end 6 pt before `x`.
+        let up_to = |s: &Session, x: f64| lines(s, t).iter().filter(|l| l.0 < 1.0 && (l.1 - (x - 6.0)).abs() < 0.01).count();
+        assert!(up_to(&s, 100.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        assert_eq!(up_to(&s, 100.0), 0, "{:?}", lines(&s, t));
+        assert!(up_to(&s, 200.0) >= 2, "{:?}", lines(&s, t));
+        s.execute("object.clippingMask.release", &json!({})).unwrap();
+        assert_eq!(up_to(&s, 200.0), 0, "{:?}", lines(&s, t));
+        assert!(up_to(&s, 100.0) >= 2, "{:?}", lines(&s, t));
+    }
+
+    fn empty_clip_group(s: &mut Session) -> u64 {
+        let mut rectangle = |x: i32, width: i32| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap()
+        };
+        let (art, left, right) = (rectangle(0, 400), rectangle(0, 100), rectangle(200, 100));
+        s.execute("select.set", &json!({"ids": [left, right]})).unwrap();
+        let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn make_warns_when_clipping_members_share_no_area() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        assert!(!plain.is_empty());
+        let clip = empty_clip_group(&mut s);
+        let out = s.execute("object.textWrap.make", &json!({"ids": [clip]})).unwrap();
+        assert_eq!(out["warning"], json!(super::NO_WRAP_AREA));
+        assert_eq!(lines(&s, t), plain);
+    }
+
+    #[test]
+    fn measurement_refresh_clears_saved_wrap_when_clipping_members_share_no_area() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = NodeId(area_type(&mut s));
+        let clip = empty_clip_group(&mut s);
+        s.execute("object.textWrap.make", &json!({"ids": [clip]})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected area type") };
+        text.wrap.push(vectorcraft_doc::text::WrapShape {
+            path: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 50.0, 100.0, 150.0)),
+            member_ends: vec![],
+            wrap: vectorcraft_doc::TextWrap::default(),
+        });
+        assert_eq!(vectorcraft_doc::text::wrap_copy_units(doc), 0);
+        assert_eq!(super::refresh_after_measurement(doc), None);
+        let NodeKind::Text(text) = &doc.node(t).unwrap().kind else { panic!("expected area type") };
+        assert!(text.wrap.is_empty());
     }
 
     /// A negative offset from Text Wrap Options lets the lines beside a wrap object run that far
@@ -362,6 +572,102 @@ mod tests {
             .unwrap()["id"]
             .as_u64()
             .unwrap()
+    }
+
+    #[test]
+    fn releasing_one_wrap_reuses_the_other_shapes_when_a_rebuild_exceeds_the_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = NodeId(area_type(&mut s));
+        let first = s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let middle = ellipse(&mut s);
+        let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut staged = (*before).clone();
+        staged.node_mut(NodeId(middle)).unwrap().extras_mut().wrap = None;
+        let mut rebuilt = staged.clone();
+        super::refresh(&before, &mut rebuilt);
+        // Three cached shapes each have one copied subpath and one shared anchor chunk.
+        let mut too_little = super::WrapRefreshBudget(8);
+        let unchanged = staged.clone();
+        assert!(too_little.refresh_layers(&before, &mut staged).is_err());
+        assert_eq!(staged.node(text), unchanged.node(text));
+        let mut budget = super::WrapRefreshBudget(9);
+        assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        budget.refresh_layers(&before, &mut staged).unwrap();
+        assert_eq!(budget.0, 0);
+        assert_eq!(staged.node(text), rebuilt.node(text));
+        let NodeKind::Text(text) = &staged.node(text).unwrap().kind else { panic!("expected area type") };
+        assert_eq!(text.wrap.len(), 2);
+    }
+
+    #[test]
+    fn releasing_wraps_can_reuse_one_layer_and_rebuild_another() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = NodeId(area_type(&mut s));
+        let first = s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let middle = ellipse(&mut s);
+        let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
+        let other = NodeId(area_type(&mut s));
+        let extra = s.execute("shape.rectangle", &json!({"x": 20, "y": 50, "width": 50, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Create a separate wrap stack", |doc, _| {
+            let above = doc.add_layer(Some("Other"));
+            for id in [other, NodeId(extra)] {
+                let mut node = std::sync::Arc::unwrap_or_clone(doc.remove(id)?);
+                node.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+                doc.insert(Some(above), usize::MAX, node)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut staged = (*before).clone();
+        for id in [NodeId(middle), other] {
+            staged.node_mut(id).unwrap().extras_mut().wrap = None;
+        }
+        let mut expected = staged.clone();
+        super::refresh(&before, &mut expected);
+
+        // The first layer retains three cached records to remove one. The second
+        // rebuilds one four-anchor outline and copies it to its newly exposed frame.
+        let mut budget = super::WrapRefreshBudget(9 + 2 * (4 + 1 + 1));
+        assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert!(frame.wrap.is_empty());
+        budget.refresh_layers(&before, &mut staged).unwrap();
+        assert_eq!(staged.node(text), expected.node(text));
+        assert_eq!(staged.node(other), expected.node(other));
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert_eq!(frame.wrap.len(), 1);
+        assert_eq!(budget.0, 0);
+    }
+
+    #[test]
+    fn text_only_edits_keep_cached_wrap_at_zero_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width":600,"height":600})).unwrap();
+        let frame = NodeId(area_type(&mut s));
+        let source = NodeId(ellipse(&mut s));
+        s.execute("object.textWrap.make", &json!({"ids":[source.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        for edit in ["text", "frame", "source", "cache"] {
+            let mut staged = (*before).clone();
+            let node = staged.node_mut(frame).unwrap();
+            let NodeKind::Text(text) = &mut node.kind else { panic!("expected area type") };
+            match edit {
+                "text" => text.runs[0].text.push_str(" edited"),
+                "frame" => text.xf *= craft_geom::Affine::translate((5.0, 0.0)),
+                "cache" => text.wrap.clear(),
+                _ => staged.node_mut(source).unwrap().extras_mut().wrap.as_mut().unwrap().offset += 1.0,
+            }
+            let snapshot = staged.clone();
+            let mut budget = super::WrapRefreshBudget(0);
+            assert_eq!(budget.refresh_layers(&before, &mut staged).is_ok(), edit == "text", "{edit}");
+            assert!(std::sync::Arc::ptr_eq(&staged.layers[0], &snapshot.layers[0]));
+        }
     }
 
     fn ellipse(s: &mut Session) -> u64 {

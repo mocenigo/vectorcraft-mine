@@ -17,13 +17,14 @@ mod defaults;
 pub mod stored_art;
 pub mod track;
 mod warp;
+pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width};
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
@@ -34,6 +35,8 @@ pub use serde_json;
 pub const DOC_KEY: &str = "brushes";
 /// Key of the current brush name (used by the Paintbrush tool) in `Document::unknown`.
 pub const CURRENT_KEY: &str = "currentBrush";
+/// Key of the Scatter seed aliases in `Document::unknown`.
+pub const SEED_NAMES: &str = "brushSeedNames";
 
 /// A named brush.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +59,12 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    /// Can a stroke with this brush take its size from its width points
+    /// (`StrokeLayer::brush_uses_width_profile`)?
+    pub fn takes_width_profile(&self) -> bool {
+        matches!(self, Self::Art(_) | Self::Pattern(_) | Self::Calligraphic(_))
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             BrushKind::Calligraphic(_) => "Calligraphic",
@@ -734,6 +743,22 @@ impl Brush {
         }
     }
 
+    /// Does the brush draw art of its own, which a stroke painted with a gradient or a pattern
+    /// leaves in its own colors? Calligraphic and Bristle brushes draw with the stroke's paint.
+    pub fn has_art(&self) -> bool {
+        !self.art().is_empty()
+    }
+
+    /// What the brush draws of its own art for `stroke`: its pieces along `path`, taken off `left`
+    /// ([`stroke_pieces_within`]), or without a path the art they are made of. `None` for a brush
+    /// without art of its own ([`Self::has_art`]).
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        self.has_art().then(|| match path {
+            Some(path) => stroke_pieces_within(doc, self, path, stroke, left),
+            None => self.art().into_iter().cloned().collect(),
+        })
+    }
+
     /// [`Brush::art`], to change (relink the resources it uses).
     pub fn art_mut(&mut self) -> Vec<&mut Node> {
         match &mut self.kind {
@@ -1088,19 +1113,266 @@ impl Brush {
 
 /// The brush library of `doc`: its stored brushes, or the defaults when it has none.
 pub fn library(doc: &Document) -> Vec<Brush> {
-    match doc.unknown.get(DOC_KEY) {
+    stored_library(doc)
+}
+
+/// Libraries of linked files, keyed by placement and then by the local or private brush name.
+pub fn mounted_libraries(doc: &Document) -> impl Iterator<Item = (&str, std::collections::BTreeMap<String, Brush>)> {
+    doc.placed_resource_documents().map(|(key, source)| {
+        let mut brushes = std::collections::BTreeMap::new();
+        for mut brush in stored_library(source) {
+            scope_brush(doc, &mut brush, key);
+            brushes.entry(brush.name.clone()).or_insert(brush);
+        }
+        for (name, original, art) in doc.mounted_brush_art_entries(key) {
+            if let Some(mut brush) = brushes.get(original).cloned() {
+                replace_brush_art(&mut brush, art);
+                brushes.insert(name.to_owned(), brush);
+            }
+        }
+        (key, brushes)
+    })
+}
+
+fn replace_brush_art(brush: &mut Brush, art: &[Node]) {
+    for (node, prepared) in brush.art_mut().into_iter().zip(art) {
+        node.clone_from(prepared);
+    }
+}
+
+/// Name the resources and swatches of `brush`, a brush of the file mounted in `doc` under `key`, as
+/// `doc` holds them.
+fn scope_brush(doc: &Document, brush: &mut Brush, key: &str) {
+    for art in brush.art_mut() {
+        vectorcraft_doc::placed_document::rename_with_brushes(art, key);
+        doc.relink_mounted_brush_art(key, art);
+    }
+}
+
+/// Resolves a writer's strokes against its document and only the mounted brushes they name.
+#[derive(Default)]
+pub struct BrushLookup {
+    local: std::cell::OnceCell<Vec<Arc<Brush>>>,
+    mounted: std::cell::RefCell<HashMap<Arc<str>, MountedBrushes>>,
+}
+
+type MountedBrushes = HashMap<String, Option<(Arc<Brush>, bool)>>;
+
+impl BrushLookup {
+    /// Look up a brush in the document's own library.
+    pub fn get(&self, doc: &Document, name: &str) -> Option<Arc<Brush>> {
+        let local = self.local.get_or_init(|| stored_library(doc).into_iter().map(Arc::new).collect());
+        local.iter().find(|brush| brush.name == name).cloned()
+    }
+
+    /// Look up the brush the stroke draws with.
+    pub fn stroke(&self, doc: &Document, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
+        self.resolved_stroke(doc, stroke).map(|(brush, _)| brush)
+    }
+
+    /// [`Brush::art_along`] for the stroke's brush; `None` without one.
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        brush.art_along(doc, path, &stroke, left)
+    }
+
+    /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
+    /// ([`resolve_stroke`]).
+    fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+        resolve_stroke(doc, stroke, |key, name| {
+            let Some(key) = key else { return self.get(doc, name).map(|brush| (brush, false)) };
+            doc.placed_brush_owner(key)?;
+            self.mounted
+                .borrow_mut()
+                .entry(key.clone())
+                .or_default()
+                .entry(name.to_owned())
+                .or_insert_with(|| placed_brush_with_resources(doc, key, name))
+                .clone()
+        })
+    }
+}
+
+/// [`mounted_brush`], and whether its art uses images, patterns, symbols or placed files.
+pub fn placed_brush_with_resources(doc: &Document, key: &str, name: &str) -> Option<(Arc<Brush>, bool)> {
+    let brush = mounted_brush(doc, key, name)?;
+    let uses_resources = brush.art().into_iter().any(vectorcraft_doc::placed_document::uses_resources);
+    Some((Arc::new(brush), uses_resources))
+}
+
+/// The brush `stroke` draws with in `doc`, and the stroke to draw. `lookup` gives a brush of the file
+/// placed under a key, or of `doc` itself without one, and whether its art uses resources of that
+/// file. A stroke whose placed file's brush uses resources that `doc` does not hold
+/// ([`Document::holds_placed_resources`]) takes `doc`'s own brush of that name, and the stroke given
+/// back then names no placed file.
+pub fn resolve_stroke<'a>(
+    doc: &Document,
+    stroke: &'a StrokeLayer,
+    mut lookup: impl FnMut(Option<&Arc<str>>, &str) -> Option<(Arc<Brush>, bool)>,
+) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+    let name = stroke.brush.as_deref()?;
+    let key = stroke.brush_placement.as_ref();
+    let (brush, uses_resources) = lookup(key, name)?;
+    if let Some(key) = key
+        && uses_resources
+        && !doc.holds_placed_resources(key)
+    {
+        let (own, _) = lookup(None, name)?;
+        return Some((own, std::borrow::Cow::Owned(StrokeLayer { brush_placement: None, ..stroke.clone() })));
+    }
+    Some((brush, std::borrow::Cow::Borrowed(stroke)))
+}
+
+/// The brush `name` of the file placed in `doc` under `key` ([`Document::placed_brush_owner`]), its
+/// resources and swatches named as `doc` holds them once the file is mounted.
+pub fn mounted_brush(doc: &Document, key: &str, name: &str) -> Option<Brush> {
+    let source = doc.placed_brush_owner(key)?;
+    let prepared = doc.mounted_brush_art(key, name);
+    let mut brush = as_drawn(&source, stored_brush(&source, prepared.map_or(name, |(original, _)| original))?);
+    if let Some((_, art)) = prepared {
+        replace_brush_art(&mut brush, art);
+    } else {
+        scope_brush(doc, &mut brush, key);
+    }
+    Some(brush)
+}
+
+/// Give placed brushes the file's resource namespace and mount the links used by those brushes.
+pub fn scope_placed_brushes(doc: &mut Document) {
+    doc.scope_placed_brushes(brush_dependencies);
+}
+
+/// `doc` as a writer bakes it, so that the strokes in the art of placed files are written with the
+/// brushes of those files ([`scope_placed_brushes`]). Borrowed when `doc` holds no placed document
+/// and no stored brushes, whose art can hold one.
+pub fn with_placed_brushes(doc: &Document) -> std::borrow::Cow<'_, Document> {
+    if !doc.has_placed() && !doc.unknown.contains_key(DOC_KEY) {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let mut scoped = doc.clone();
+    scope_placed_brushes(&mut scoped);
+    std::borrow::Cow::Owned(scoped)
+}
+
+fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
+    // The built-in brushes carry no placed artwork.
+    if !doc.unknown.contains_key(DOC_KEY) {
+        return Vec::new();
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = std::collections::BTreeSet::new();
+    let mut enqueue = |node: &Node, pending: &mut std::collections::BTreeSet<String>| {
+        let type_path = match &node.kind {
+            NodeKind::Text(text) => text.type_path_paint.as_deref(),
+            _ => None,
+        };
+        for item in node.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
+            if let AppearanceItem::Stroke(stroke) = item
+                && stroke.visible
+                && stroke.brush_placement.is_none()
+                && let Some(name) = &stroke.brush
+                && seen.insert(name.clone())
+            {
+                pending.insert(name.clone());
+            }
+        }
+    };
+    for root in art {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| enqueue(node, &mut pending));
+    }
+    let mut placements = Vec::new();
+    while let Some(name) = pending.pop_first() {
+        let Some(brush) = stored_brush(doc, &name) else { continue };
+        for root in brush.art() {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                if let NodeKind::PlacedDocument(placed) = &node.kind {
+                    placements.push(placed.as_ref().clone());
+                }
+                enqueue(node, &mut pending);
+            });
+        }
+    }
+    placements
+}
+
+fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
+    let Some(raw) = doc.unknown.get(DOC_KEY) else { return defaults().iter().find(|b| b.name == name).cloned() };
+    let entries = raw.as_array()?;
+    fn named<'a>(entries: &'a [serde_json::Value], name: &'a str) -> impl Iterator<Item = &'a serde_json::Value> {
+        entries.iter().filter(move |entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
+    }
+    if let Some(brush) = named(entries, name).find_map(|entry| Brush::from_json(entry.clone()).ok()) {
+        return Some(brush);
+    }
+    // Only duplicate names can resolve to a name absent from the stored entries.
+    let (base, suffix) = name.rsplit_once(' ')?;
+    let number = suffix.parse::<u64>().ok()?;
+    if number < 2 || suffix != number.to_string() {
+        return None;
+    }
+    let mut reserved = std::collections::HashSet::new();
+    for entry in entries {
+        let Some(suffix) = entry.get("name").and_then(serde_json::Value::as_str).and_then(|name| name.strip_prefix(base)?.strip_prefix(' ')) else {
+            continue;
+        };
+        if let Ok(n) = suffix.parse::<u64>()
+            && (2..=number).contains(&n)
+            && suffix == n.to_string()
+            && !reserved.contains(&n)
+            && Brush::from_json(entry.clone()).is_ok()
+        {
+            reserved.insert(n);
+        }
+    }
+    let mut duplicates = named(entries, base).filter_map(|entry| Brush::from_json(entry.clone()).ok()).skip(1);
+    for n in (2..=number).filter(|n| !reserved.contains(n)) {
+        let brush = duplicates.next()?;
+        if n == number {
+            return Some(Brush { name: name.to_owned(), ..brush });
+        }
+    }
+    None
+}
+
+fn stored_library(doc: &Document) -> Vec<Brush> {
+    let library = match doc.unknown.get(DOC_KEY) {
         Some(v) => parse_library(v),
         None => defaults().to_vec(),
+    };
+    library.into_iter().map(|brush| as_drawn(doc, brush)).collect()
+}
+
+/// `brush` of `doc`'s library as it is drawn: in a document that draws its open paths without their
+/// fills ([`Document::hides_open_fills`]), so does the brush's art.
+fn as_drawn(doc: &Document, mut brush: Brush) -> Brush {
+    if doc.hides_open_fills() {
+        for art in brush.art_mut() {
+            if let std::borrow::Cow::Owned(drawn) = doc.piece_with_open_fills_hidden(art) {
+                *art = drawn;
+            }
+        }
     }
+    brush
 }
 
 /// Parse a stored library value (malformed entries are skipped, values kept within their
 /// ranges; see [`Brush::from_json`]). A name that repeats is kept by its first brush, and each
 /// later brush of that name is numbered ([`number_repeated_names`]).
 pub fn parse_library(v: &serde_json::Value) -> Vec<Brush> {
-    let mut lib: Vec<Brush> = v.as_array().map(|a| a.iter().filter_map(|b| Brush::from_json(b.clone()).ok()).collect()).unwrap_or_default();
+    let mut lib: Vec<_> = parse_library_entries(v).map(|(brush, _)| brush).collect();
     number_repeated_names(&mut lib);
     lib
+}
+
+/// The parsed brushes and their original array positions.
+pub fn parse_library_with_slots(v: &serde_json::Value) -> (Vec<Brush>, Vec<usize>) {
+    let (mut lib, slots): (Vec<_>, _) = parse_library_entries(v).unzip();
+    number_repeated_names(&mut lib);
+    (lib, slots)
+}
+
+fn parse_library_entries(v: &serde_json::Value) -> impl Iterator<Item = (Brush, usize)> + '_ {
+    v.as_array().into_iter().flatten().enumerate().filter_map(|(slot, raw)| Brush::from_json(raw.clone()).ok().map(|brush| (brush, slot)))
 }
 
 /// Renames the second and later brushes of each repeated name in `lib` to the first "Name 2",
@@ -1142,9 +1414,51 @@ pub fn store(doc: &mut Document, lib: &[Brush]) {
     }
 }
 
+/// Add `added` at the end of the document's brush library, which starts from the default brushes
+/// when `doc` stores none. The stored entries stay as they are, those that can't be read as
+/// brushes included. The names are the caller's to keep free. Art in `added` that holds images or
+/// placed documents is given ids as [`store`] gives them.
+pub fn append(doc: &mut Document, added: &[Brush]) {
+    if added.is_empty() {
+        return;
+    }
+    let Some(stored) = doc.unknown.get_mut(DOC_KEY).and_then(serde_json::Value::as_array_mut) else {
+        let mut lib = library(doc);
+        lib.extend_from_slice(added);
+        return store(doc, &lib);
+    };
+    stored.extend(added.iter().filter_map(|b| serde_json::to_value(b).ok()));
+    if added.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
+        stored_art::StoredArt::persist_ids(doc);
+    }
+}
+
+/// Preserve the random stroke placements of brushes copied under private resource names.
+pub fn keep_stroke_seed_names(doc: &mut Document, names: &std::collections::BTreeMap<String, String>) {
+    if names.is_empty() {
+        return;
+    }
+    let aliases = doc.unknown.entry(SEED_NAMES).or_insert_with(|| serde_json::json!({}));
+    if !aliases.is_object() {
+        *aliases = serde_json::json!({});
+    }
+    if let Some(aliases) = aliases.as_object_mut() {
+        let added: Vec<_> = names
+            .iter()
+            .map(|(original, private)| {
+                let seed = aliases.get(original).and_then(serde_json::Value::as_str).unwrap_or(original);
+                (private.clone(), serde_json::Value::String(seed.to_owned()))
+            })
+            .collect();
+        for (name, seed) in added {
+            aliases.entry(name).or_insert(seed);
+        }
+    }
+}
+
 /// Find a brush by name.
 pub fn find(doc: &Document, name: &str) -> Option<Brush> {
-    library(doc).into_iter().find(|b| b.name == name)
+    BrushLookup::default().get(doc, name).map(Arc::unwrap_or_clone)
 }
 
 /// The current brush name (Paintbrush tool, Brushes panel highlight).
@@ -1170,6 +1484,72 @@ fn tolerance(scale: f64) -> f64 {
     (0.02 * scale).clamp(0.01, 0.25)
 }
 
+/// Evaluate a stroke and its group blend for drawing on a print plate.
+pub fn drawing_pieces(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+) -> (Vec<Node>, BlendMode) {
+    drawing_pieces_at(doc, brush, path, stroke, plate, craft_geom::Vec2::ZERO)
+}
+
+/// Evaluate a brush on geometry rebased by a writer, using the offset when computing its seed.
+pub fn drawing_pieces_at(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    origin: craft_geom::Vec2,
+) -> (Vec<Node>, BlendMode) {
+    drawing_pieces_with_source(doc, brush, path, stroke, plate, origin, None)
+}
+
+/// Evaluate rebased geometry with the source path when the writer retained it.
+pub fn drawing_pieces_with_source(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    origin: craft_geom::Vec2,
+    source_path: Option<&BezPath>,
+) -> (Vec<Node>, BlendMode) {
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    drawing_pieces_with_budget(doc, brush, path, stroke, plate, (origin, source_path), &mut budget)
+}
+
+/// The writer's symbol budget for expanding the source art of brush stamps.
+pub struct BrushSymbolBudget<'a> {
+    pub used: &'a mut u64,
+    pub limit: u64,
+    pub depth_limit: usize,
+    pub left_out: bool,
+}
+
+impl<'a> BrushSymbolBudget<'a> {
+    pub fn new(used: &'a mut u64, limit: u64) -> Self {
+        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false }
+    }
+}
+
+/// Evaluate a brush stroke and charge the writer for any symbol art it expands.
+pub fn drawing_pieces_with_budget(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    geometry: (craft_geom::Vec2, Option<&BezPath>),
+    budget: &mut BrushSymbolBudget<'_>,
+) -> (Vec<Node>, BlendMode) {
+    let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut warp::Room::All))
+}
+
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
 /// 0, and never draw a brushed stroke (so they never recurse): their own strokes carry no brush,
 /// and what they draw by name that would draw one is left out ([`leave_out_brushed`]).
@@ -1177,25 +1557,126 @@ fn tolerance(scale: f64) -> f64 {
 /// brush settings ([`StrokeLayer::brush_options`]) replace the brush's values
 /// ([`Brush::with_stroke_options`]); settings that do not read draw the brush as it is.
 pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer) -> Vec<Node> {
-    let edited;
-    let brush = if stroke.brush_options.is_empty() {
-        brush
-    } else {
-        match brush.with_stroke_options(&stroke.brush_options) {
-            Ok(b) => {
-                edited = b;
-                &edited
-            }
-            Err(_) => brush,
-        }
+    drawing_pieces(doc, brush, bp, stroke, None).0
+}
+
+/// The size of type `t` beside the anchors of paths, for a limit on copies: a byte of its text and of
+/// its ruby readings counts as an anchor, and a run without text as one byte.
+pub fn type_size(t: &vectorcraft_doc::TextObject) -> usize {
+    let runs = t.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len().max(1)));
+    t.ruby.iter().fold(runs, |n, r| n.saturating_add(r.text.len()))
+}
+
+/// [`stroke_pieces`] of a brush with art of its own ([`Brush::has_art`]) for a caller that looks at
+/// no more than `left` objects, anchors and bytes of type ([`type_size`]): the pieces come off it as
+/// they are made, and none is made once it is 0. The last piece can hold more than was left.
+pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    let mut room = warp::Room::Size(left);
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
+}
+
+/// What [`stroke_pieces_within_objects`] may still make. No piece is made once any of it is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PieceRoom {
+    /// Objects the pieces draw, those of their opacity masks' art included and those left out for
+    /// drawing a brushed stroke ([`draws_brushed`]) excluded.
+    pub objects: usize,
+    /// Objects of the brush's art copied to make the pieces, whether or not a piece keeps them.
+    pub copied: usize,
+    /// Anchors of the pieces' paths, and the points of the meshes and envelopes, the bytes of type
+    /// ([`type_size`]) and the anchors of type paths and blend spines in the art copied. The masks of
+    /// instances that a piece leaves out for drawing a brushed stroke count, as they are copied and
+    /// moved with the piece before that.
+    pub points: usize,
+}
+
+impl PieceRoom {
+    /// Whether there is no room for another piece.
+    pub fn spent(&self) -> bool {
+        self.objects == 0 || self.copied == 0 || self.points == 0
+    }
+}
+
+/// [`stroke_pieces_within`] for a caller that limits the objects drawn apart from the work of making
+/// them. The brush's art comes off `left` before each piece is made of it, and what the piece draws
+/// after. The last piece can hold more than was left. None is made of a brush whose art is left out
+/// whole. `known` holds what [`draws_brushed`] found of `doc` for earlier strokes.
+pub fn stroke_pieces_within_objects(
+    doc: &Document,
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    left: &mut PieceRoom,
+    known: &mut Known,
+) -> Vec<Node> {
+    if brush.has_art() && brush.art().into_iter().all(|art| instance_draws_brushed(doc, art, known)) {
+        return vec![];
+    }
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    let mut room = warp::Room::Objects { left, doc, known };
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
+}
+
+/// Whether any track can draw a pattern brush's start or end tile.
+pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
+    warp::pattern_has_open_tracks(bp)
+}
+
+/// Returns whether any track of `bp` reaches the scatter brush's first copy position, half a step
+/// from the start of the track. For size and spacing, Fixed uses the first value, pen modes
+/// interpolate between the two values using the pen at the start of the track, and Random uses
+/// the smallest value in its range. `art_width` comes from [`scatter_art_width`]. The stroke's
+/// own brush settings apply as in [`stroke_pieces`]. Other brush kinds return true.
+pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: &StrokeLayer) -> bool {
+    let brush = with_stroke_settings(brush, stroke);
+    let BrushKind::Scatter(s) = &brush.kind else { return true };
+    warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
+}
+
+/// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
+/// and settings that do not read leave the brush as it is.
+fn with_stroke_settings<'a>(brush: &'a Brush, stroke: &StrokeLayer) -> std::borrow::Cow<'a, Brush> {
+    if stroke.brush_options.is_empty() {
+        return std::borrow::Cow::Borrowed(brush);
+    }
+    brush.with_stroke_options(&stroke.brush_options).map_or(std::borrow::Cow::Borrowed(brush), std::borrow::Cow::Owned)
+}
+
+fn stroke_weight(stroke: &StrokeLayer) -> f64 {
+    if stroke.width > 0.0 { stroke.width } else { 1.0 }
+}
+
+fn stroke_pieces_at(
+    doc: &Document,
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
+    (budget, room): (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
+) -> (Vec<Node>, BlendMode) {
+    let brush = with_stroke_settings(brush, stroke);
+    let brush = brush.as_ref();
+    let w = stroke_weight(stroke);
+    let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key));
+    let owner = owner.as_deref().unwrap_or(doc);
+    let name = brush.name.as_str();
+    let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);
+    let seed_of = |salt| match source_path {
+        Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
+        None => track::seed_of(bp, salt, origin),
     };
-    let w = if stroke.width > 0.0 { stroke.width } else { 1.0 };
+    let seed = std::cell::OnceCell::new();
+    let scatter_seed = || *seed.get_or_init(|| seed_of(seed_name));
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, &brush.name),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, &brush.name),
-        BrushKind::Art(a) => warp::art(a, bp, w, stroke),
-        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, &brush.name),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(name)),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
+        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
+        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed(), room),
+        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, room),
     };
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern
@@ -1205,8 +1686,8 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         for item in &mut n.appearance.items {
             if matches!(item.paint(), Paint::Solid { .. }) {
                 match item {
-                    vectorcraft_doc::AppearanceItem::Fill(f) => f.source_inks = used(&f.paint),
-                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.source_inks = used(&s.paint),
+                    AppearanceItem::Fill(f) => f.source_inks = used(&f.paint),
+                    AppearanceItem::Stroke(s) => s.source_inks = used(&s.paint),
                 }
             }
         }
@@ -1236,24 +1717,221 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     // One piece per copy, in the order the copies run along the path.
     if let BrushKind::Scatter(s) = &brush.kind {
         if s.hue_jitter > 0.0 {
-            colorize::jitter_hues(&mut out, s.hue_jitter, track::seed_of(bp, &brush.name));
+            colorize::jitter_hues(&mut out, s.hue_jitter, scatter_seed());
         }
         if s.saturation_jitter > 0.0 {
-            colorize::jitter_saturations(&mut out, s.saturation_jitter, track::seed_of(bp, &brush.name));
+            colorize::jitter_saturations(&mut out, s.saturation_jitter, scatter_seed());
         }
         if s.brightness_jitter > 0.0 {
-            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, track::seed_of(bp, &brush.name));
+            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, scatter_seed());
         }
     }
-    leave_out_brushed(doc, &mut out, &mut Known::new());
-    out
+    match room {
+        warp::Room::Objects { known, .. } => leave_out_brushed(doc, &mut out, known),
+        warp::Room::All | warp::Room::Size(_) => leave_out_brushed(doc, &mut out, &mut Known::new()),
+    }
+    let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
+    if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
+        vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
+            for piece in &mut out {
+                materialize_brush_symbols(piece, doc, plate, budget, 0);
+            }
+        });
+    }
+    // Stored brush art still has source-space patterns and unlinked masks. Calligraphic and
+    // bristle pieces copy the stroke paint, whose pattern has already been rebased.
+    if origin != craft_geom::Vec2::ZERO && !matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)) {
+        for piece in &mut out {
+            vectorcraft_doc::placed_document::rebase_materialized_art(piece, origin);
+        }
+    }
+    let mut blend = stroke.blend;
+    if let Some(plate) = plate {
+        if overprints && plate.is_postscript() {
+            for piece in &mut out {
+                mark_brush_overprints(piece);
+            }
+        } else if overprints {
+            // Classify the generated paints while they still carry their source inks. Once
+            // separated, a color with no ink on this plate also looks like paper white.
+            if out.iter().any(|piece| brush_has_knockout(piece, plate)) {
+                for piece in &mut out {
+                    darken_brush_paints(piece, plate);
+                }
+            } else {
+                blend = BlendMode::Darken;
+            }
+        }
+        for piece in &mut out {
+            plate.convert(piece);
+        }
+    }
+    (out, blend)
+}
+
+fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_doc::BrushPlate, budget: &mut BrushSymbolBudget<'_>, depth: usize) {
+    if !n.visible || n.opacity <= 0.0 {
+        return;
+    }
+    if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+        && let Some(source) = plate.source_symbol_art(symbol)
+    {
+        let map = doc.symbol_slice_map(symbol, *xf);
+        let generated = map.map_or_else(|| source.count_with_masks() as u64, |map| map.most_placed(source, doc));
+        let most = if map.is_some() { generated } else { source.count() as u64 };
+        if depth >= budget.depth_limit
+            || budget.used.saturating_add(most) > budget.limit
+            || generated > vectorcraft_doc::MAX_SYMBOL_NODES
+            || !vectorcraft_doc::live::charge_generated(generated as usize)
+        {
+            n.visible = false;
+            budget.left_out = true;
+            return;
+        }
+        if let Some(mut art) = vectorcraft_doc::charge_symbol_art(budget.used, most, || {
+            let art = vectorcraft_doc::symbol_overrides::instance_art(source, n);
+            let art = match map {
+                Some(map) => map.place(&art, doc),
+                None => {
+                    let mut art = art;
+                    art.transform(*xf, false);
+                    art
+                }
+            };
+            let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
+            (art, count)
+        }) {
+            // Ordinary symbol drawing forces the placed definition root. The new group
+            // must draw that root as a child while respecting its descendants' visibility.
+            art.visible = true;
+            materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
+            n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
+        } else {
+            n.visible = false;
+            budget.left_out = true;
+        }
+        return;
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, depth);
+    }
+}
+
+fn frame_paint_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    let frame = match &n.kind {
+        NodeKind::Text(text) if n.extras().perspective.is_none() => text.type_path_appearance(),
+        _ => None,
+    };
+    frame.into_iter().flat_map(|appearance| &appearance.items)
+}
+
+fn brush_paint_items(n: &mut Node) -> impl Iterator<Item = &mut AppearanceItem> {
+    let frame = match &mut n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items))
+}
+
+fn mark_brush_overprints(n: &mut Node) {
+    for item in brush_paint_items(n) {
+        if item.blend() == BlendMode::Normal {
+            *item.overprint_mut() = true;
+        }
+    }
+    if matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.as_deref().is_some_and(|paint| !paint.is_none()) {
+        n.extras_mut().colorize_overprint = true;
+    }
+    if let NodeKind::Text(text) = &mut n.kind {
+        for run in &mut text.runs {
+            run.style.overprint_fill = true;
+            run.style.overprint_stroke = true;
+        }
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        mark_brush_overprints(Arc::make_mut(child));
+    }
+}
+
+/// Whether the brush draws any paper-white paint that must knock out.
+fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
+    if !n.visible || n.opacity <= 0.0 {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+            return children.split_first().is_some_and(|(clip, rest)| {
+                let paint = clip.clip_paint();
+                paint
+                    .background
+                    .iter()
+                    .chain(&paint.fill)
+                    .chain(&paint.stroke)
+                    .chain(rest.iter().map(Arc::as_ref))
+                    .any(|n| brush_has_knockout(n, plate))
+            });
+        }
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            return children.iter().any(|c| brush_has_knockout(c, plate));
+        }
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
+        _ => return false,
+    }
+    n.appearance.items.iter().chain(frame_paint_items(n)).any(|item| {
+        item.visible()
+            && item.opacity() > 0.0
+            && item.blend() == BlendMode::Normal
+            && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
+            && plate.discards_white(item.paint())
+    }) || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+        r.inline.is_none() && (plate.discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && plate.discards_white(&r.style.stroke))
+    }))
+}
+
+/// Where a brush has a knockout, composite its other paints individually in drawing order.
+fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
+    if !n.visible || n.opacity <= 0.0 {
+        return;
+    }
+    match &mut n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for child in children {
+                darken_brush_paints(Arc::make_mut(child), plate);
+            }
+            return;
+        }
+        // Artwork painted as an object (such as a scatter image) overprints as a whole.
+        _ => {
+            if n.blend == BlendMode::Normal {
+                n.blend = BlendMode::Darken;
+            }
+            return;
+        }
+    }
+    for item in brush_paint_items(n) {
+        if item.paint().is_none() || plate.discards_white(item.paint()) || item.blend() != BlendMode::Normal {
+            continue;
+        }
+        match item {
+            AppearanceItem::Fill(f) => f.blend = BlendMode::Darken,
+            AppearanceItem::Stroke(s) => s.blend = BlendMode::Darken,
+        }
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        for run in &mut t.runs {
+            run.style.overprint_fill = !run.style.fill.is_none() && !plate.discards_white(&run.style.fill);
+            run.style.overprint_stroke = run.style.has_stroke() && !plate.discards_white(&run.style.stroke);
+        }
+    }
 }
 
 /// A symbol (`false`) or pattern (`true`) of a document, by name: what art draws by name.
 type Named<'a> = (bool, &'a str);
 
-/// What [`draws_brushed`] found of each symbol and pattern so far.
-type Known = HashMap<(bool, String), bool>;
+/// What [`draws_brushed`] found of each symbol and pattern of the same document so far.
+pub type Known = HashMap<(bool, String), bool>;
 
 /// The symbol an instance draws and the patterns that paint `n` (not its children).
 fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
@@ -1268,9 +1946,10 @@ fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
     symbol.into_iter().chain(patterns)
 }
 
-/// Does drawing the symbol or pattern `def` of `doc` draw a brushed stroke: in its art, or in
-/// the art of the symbols and patterns that uses (and so on)? `known`: the answers so far.
-fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
+/// Whether drawing the named symbol (`false`) or pattern (`true`) of `doc` draws a brushed stroke
+/// in its art or in the art it draws by name. Brush expansion omits such instances and paints.
+/// Reuse `known` for queries of the same document.
+pub fn draws_brushed(doc: &Document, def: (bool, &str), known: &mut Known) -> bool {
     let key = (def.0, def.1.to_string());
     if let Some(&answer) = known.get(&key) {
         return answer;
@@ -1284,14 +1963,17 @@ fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
     // Without recursion, each one looked at once: they may use one another without end.
     let (mut seen, mut stack) = (std::collections::HashSet::from([key.clone()]), art(def));
     // A brush name the library lacks draws a plain stroke ([`node_pieces`]), which runs no brush.
-    let mut names: Option<std::collections::HashSet<String>> = None;
-    let mut resolves = |n: &Node| {
-        let names = names.get_or_insert_with(|| library(doc).into_iter().map(|b| b.name).collect());
-        n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.as_ref().is_some_and(|b| names.contains(b))))
+    let brushes = BrushLookup::default();
+    let resolves = |n: &Node| {
+        n.appearance
+            .items
+            .iter()
+            .chain(frame_paint_items(n).filter(|i| !i.paint().is_none()))
+            .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && brushes.stroke(doc, s).is_some()))
     };
     let mut answer = false;
     while let Some(n) = stack.pop() {
-        if has_brush(n) && resolves(n) {
+        if resolves(n) {
             answer = true;
             break;
         }
@@ -1304,6 +1986,22 @@ fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
     }
     known.insert(key, answer);
     answer
+}
+
+/// Whether `n` is an instance that [`leave_out_brushed`] leaves out.
+fn instance_draws_brushed(doc: &Document, n: &Node, known: &mut Known) -> bool {
+    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if draws_brushed(doc, (false, symbol.as_str()), known))
+}
+
+/// How many objects [`leave_out_brushed`] keeps of the piece `n`, counted as
+/// [`Node::count_with_masks`] counts them.
+fn kept_objects(doc: &Document, n: &Node, known: &mut Known) -> usize {
+    if instance_draws_brushed(doc, n, known) {
+        return 0;
+    }
+    let own = usize::from(!n.is_ruler_guide());
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    n.children().into_iter().flatten().chain(mask).fold(own, |count, c| count.saturating_add(kept_objects(doc, c, known)))
 }
 
 /// Leave out of brush pieces `nodes` what they draw by name that draws a brushed stroke
@@ -1354,18 +2052,18 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     if !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some())) {
         return None;
     }
-    let lib = library(doc);
+    let brushes = BrushLookup::default();
     let mut out = vec![];
     let mut any = false;
     for item in &n.appearance.items {
         let AppearanceItem::Stroke(st) = item else { continue };
-        let Some(b) = st.brush.as_deref().and_then(|name| lib.iter().find(|x| x.name == name)) else { continue };
+        let Some((b, st)) = brushes.resolved_stroke(doc, st) else { continue };
         if !st.visible || st.paint.is_none() {
             any = true;
             continue;
         }
         any = true;
-        let pieces = stroke_pieces(doc, b, &bp, st);
+        let pieces = stroke_pieces(doc, &b, &bp, &st);
         if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
             let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
             row.opacity = st.opacity;
@@ -1401,12 +2099,9 @@ pub fn has_brush(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible))
 }
 
-/// Does `stroke` draw with a brush of `lib` (the document's [`library`])? [`stroke_pieces`] sizes
-/// brush art from the brush and the stroke weight and does not read the stroke's width profile, so
-/// the profile does not change what such a stroke draws. A stroke without a brush, or one that
-/// names a brush `lib` lacks, draws a plain stroke, which follows the profile.
+/// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
-    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name))
+    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
 }
 
 /// How far brush art can paint past the visual box of `n`: `16 × w + 8`, where `w` is the widest
@@ -1421,7 +2116,7 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
+    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None }).fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 
@@ -1452,8 +2147,8 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     pieces.extend(strokes.flatten());
     let mut children: Vec<Arc<Node>> = vec![];
     let mut base = n.clone();
-    let lib = library(doc);
-    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if keeps_brush_size(&lib, s)));
+    let brushes = BrushLookup::default();
+    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if brushes.stroke(doc, s).is_some()));
     // Visibility belongs to the replacement so showing it later also shows the editable base.
     base.visible = true;
     // Hidden paint still belongs to the editable base, even though it does not affect paint order.
@@ -1481,6 +2176,10 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     g.knockout = n.knockout;
     g.knockout_shape = n.knockout_shape;
     g.extras_mut().mask = n.extras().mask.clone();
+    // The art of a graph's copy of a design is still that copy, so its mask follows the graph.
+    if n.extras().graph_design_art {
+        g.extras_mut().graph_design_art = true;
+    }
     g.name = n.name.clone();
     Some(g)
 }

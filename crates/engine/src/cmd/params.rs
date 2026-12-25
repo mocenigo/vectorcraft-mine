@@ -376,7 +376,10 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|k| !keys.contains(&k.as_str())) {
+    match given.keys().find(|key| {
+        let key = key.as_str();
+        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
+    }) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
     }
@@ -464,7 +467,10 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
-/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse.
+/// for a filter that keeps one must have four finite coefficients and a finite inverse, a
+/// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients, a stored
+/// `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a stored
+/// `_rasterEffects` for Transform must be a list of raster and Transform effects.
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -485,11 +491,26 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     if let Some(key) = given.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(unknown(id, key, &keys));
     }
-    if matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer")
+    if vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS.contains(&effect)
         && let Some(basis) = given.get("_textureBasis")
         && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
     {
         return Err(bad(id, "`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse"));
+    }
+    if effect == "distort.transform"
+        && let Some(key) =
+            ["moveMap", "referenceMap"].into_iter().find(|k| given.get(*k).is_some_and(|m| !vectorcraft_render::effects::valid_placement_map(m)))
+    {
+        return Err(bad(id, format!("`{key}` must be four finite coefficients [a, b, c, d]")));
+    }
+    if given.get("_scaled").is_some_and(|v| vectorcraft_render::effects::pixel::valid_scaled(effect, v) == Some(false)) {
+        return Err(bad(id, "`_scaled` must be an object of the effect's sizes as numbers"));
+    }
+    if effect == "distort.transform"
+        && let Some(stored) = given.get("_rasterEffects")
+        && !vectorcraft_render::effects::valid_stored_raster_effects(stored)
+    {
+        return Err(bad(id, "`_rasterEffects` must be a list of raster effects and Transform effects {id, params, visible}"));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -535,6 +556,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_center(id, effect, params)?;
     check_effect_halftone_style(id, effect, params)?;
     check_effect_halftone_screening(id, effect, params)?;
+    check_effect_halftone_inks(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
 }
 
@@ -558,6 +580,16 @@ pub(crate) fn check_effect_halftone_screening(id: &str, effect: &str, params: &V
         return Ok(());
     }
     super::halftone::screening_param(id, params).map(|_| ())
+}
+
+/// Validates Vector Halftone's ink angles and visibility ([`super::halftone::inks_param`]).
+/// CMYK screens require at least one visible ink. `effect.setParams` also checks each edited
+/// effect's resulting mode and ink visibility.
+pub(crate) fn check_effect_halftone_inks(id: &str, effect: &str, params: &Value) -> Result<()> {
+    if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return Ok(());
+    }
+    super::halftone::inks_param(id, params).map(|_| ())
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
@@ -628,8 +660,8 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
 /// and a Gaussian Blur's `linear` is true or false. A Pathfinder effect's `precision` is a number and
 /// its `removeRedundantPoints` and `removeUnpainted` are true or false. A Glass, Texturizer or Rough
 /// Pastels `textureImage`, an SVG filter's `name` and `xml`, a Warp's `version`, the `style` of Crop
-/// Marks and an Extrude & Bevel's custom `bevelName` and `bevelProfile` have checks of their own;
-/// they aren't listed.
+/// Marks, Mosaic Tiles' and Patchwork's `_scaled` and an Extrude & Bevel's custom `bevelName` and
+/// `bevelProfile` have checks of their own; they aren't listed.
 pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
     use vectorcraft_render::effects;
     let number = || Some(Value::from(0.0));
@@ -638,6 +670,7 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         "variation" if effect == "stylize.scribble" => number(),
         "width" if effect == "path.outlineStroke" => number(),
         "linear" if effect == "blur.gaussian" => Some(Value::Bool(false)),
+        "scaleSharesSwapped" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
         "removeRedundantPoints" | "removeUnpainted" if effects::takes_pathfinder_options(effect) => Some(Value::Bool(false)),
         _ => None,
@@ -770,6 +803,7 @@ pub const UNCHECKED: &[&str] = &[
     "edit.colors.adjustBalance",
     "edit.colors.invert",
     "edit.colors.saturate",
+    "edit.colors.toCMY",
     "edit.colors.toCMYK",
     "edit.colors.toGrayscale",
     "edit.colors.toRGB",
@@ -818,9 +852,7 @@ pub const UNCHECKED: &[&str] = &[
     "object.puppetWarp",
     "object.rasterize",
     "object.repeat.options",
-    "object.setBounds",
     "object.setOverprint",
-    "object.setProps",
     "object.slice.divide",
     "object.slice.options",
     "object.transformAgain",
@@ -859,7 +891,6 @@ pub const UNCHECKED: &[&str] = &[
     "transparency.disableOpacityMask",
     "transparency.enableOpacityMask",
     "transparency.linkOpacityMask",
-    "transparency.set",
     "transparency.setOpacityMask",
     "transparency.unlinkOpacityMask",
     "type.pathOptions",
@@ -956,9 +987,10 @@ fn screen_option_keys() -> Vec<&'static str> {
     keys
 }
 
-/// A format row of Export for Screens, or the settings of a format, without the keys the export
-/// refuses in it ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too:
-/// a saved row or preset that holds a key that is no longer read loads without it.
+/// A format row of Export for Screens without the keys the export refuses in it
+/// ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too: a saved row
+/// that holds a key that is no longer read loads without it. The settings of a format go through
+/// [`drop_unread_format_settings`].
 pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
     fn retain_tree(o: &mut serde_json::Map<String, Value>, schema: &serde_json::Map<String, Value>) {
         o.retain(|k, _| schema.contains_key(k));
@@ -976,6 +1008,14 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
             retain_tree(v, schema);
         }
     }
+}
+
+/// The settings of a format in Export for Screens without the keys the export refuses in them
+/// ([`drop_unread_row_options`]) and without a row's own keys (`ppi`, `scale`, `suffix`…), which
+/// only a row of `formats` sets.
+pub fn drop_unread_format_settings(settings: &mut serde_json::Map<String, Value>) {
+    settings.retain(|k, _| !super::fileio::SCREEN_ROW_KEYS.contains(&k.as_str()));
+    drop_unread_row_options(settings);
 }
 
 /// [`option_trees`] of Export for Screens: its remembered settings mark PDF security whose
@@ -1066,6 +1106,9 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
         }
         // Export Assets exports with, and stores, Export for Screens' format rows and settings.
         ("assets.export" | "assets.settings.set", _) => return check_screen_rows(id, "", given),
+        ("pdf.preset.save", _) if given.contains_key("tagged") => {
+            return Err(bad(id, "a PDF preset doesn't keep `tagged`: give it to the export (document.exportPdf)"));
+        }
         _ => {}
     }
     let mut keys: Vec<&str> = vec!["path", "format", "acknowledgeLoss"];
@@ -1122,8 +1165,7 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
-/// [`check_params`] for a step of a batch when `in_batch`: batches can't nest, so the steps of a
-/// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
+/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
     if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
@@ -1135,6 +1177,21 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         check_effect_params(id, effect, given)?;
     }
     check_export_options(id, params)?;
+    // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
+    if id == "object.ungroup" {
+        if !matches!(params, Value::Null | Value::Object(_)) {
+            return Err(bad(id, "params must be an object"));
+        }
+        super::switch_or(params, "includeClipGroups", false, id)?;
+    }
+    // Expand as Wireframes's switch is checked before a batch's first step.
+    if id == "effect.expandAsWireframes" {
+        super::wireframe::check_params(params)?;
+    }
+    // Release's switch is checked before a batch's first step.
+    if id == "object.repeat.release" {
+        super::switch_or(params, "selectShapesOnly", false, id)?;
+    }
     if UNCHECKED.contains(&id) {
         return Ok(());
     }
@@ -1143,16 +1200,46 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     check_member_keys(id, params)?;
     if in_batch {
         crate::schemas::check(spec, params, false)?;
+        match id {
+            crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
+            "document.exportFont" => crate::font_export::check_explicit_options(params)?,
+            "document.exportFontFeatures" => crate::font_export::check_feature_file_options(params)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::font_install::INSTALL => crate::font_install::check_explicit_options(params)?,
+            "document.exportFontCollection" => crate::font_collection::check_explicit_options(params)?,
+            _ => {}
+        }
     }
-    if matches!(id, "command.batch" | "action.batch") && !in_batch {
-        for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if let Some(step_id) = step.get("command").and_then(Value::as_str) {
-                let checked = check_params_in(step_id, step.get("params").unwrap_or(&Value::Null), true);
-                // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
-                match checked {
-                    Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
-                    checked => checked?,
+    // A batch with `discard: true` checks its preview as a step, and a batch preview's own steps, before
+    // it ends an open preview.
+    if id == "command.batch"
+        && !in_batch
+        && let Some(preview) = params.get("preview")
+        && let Some(preview_id) = preview.get("command").and_then(Value::as_str)
+    {
+        check_params_in(preview_id, preview.get("params").unwrap_or(&Value::Null), preview_id != "command.batch")?;
+    }
+    let steps = match id {
+        "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
+        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        _ => None,
+    };
+    let empty = Value::Object(Default::default());
+    for (i, step) in steps.into_iter().flatten().enumerate() {
+        if let Some(step_id) = step.get("command").and_then(Value::as_str) {
+            let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
+            let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
+                "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
+                    if id == "action.batch" =>
+                {
+                    crate::font_export::check_batch_path(params, step_params, step_id)
                 }
+                _ => Ok(()),
+            });
+            // An `action.batch` names the step it refuses by its place, from 1, as its own checks and its steps' errors do.
+            match checked {
+                Err(e) if id == "action.batch" => return Err(bad(id, super::fileio::action_step(i, step_id, &e.to_string()))),
+                checked => checked?,
             }
         }
     }

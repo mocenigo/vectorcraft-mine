@@ -67,6 +67,48 @@ fn marks_and_separations_are_written() {
 }
 
 #[test]
+fn in_rip_separations_write_one_page_that_the_device_separates() {
+    let mut s = session(1);
+    let settings = json!({"output": {"mode": "inRipSeparations", "inks": [{"name": "Cyan", "frequency": 120, "angle": 30}]}});
+    let (ps, v) = print_ps(&mut s, json!({"settings": settings}));
+    assert_eq!(v["pages"], 1);
+    assert!(dsc(&ps, "PlateColor").is_empty(), "{ps}");
+    assert!(ps.contains("/Separations true") && ps.contains("/SeparationOrder [/Cyan\n/Magenta\n/Yellow\n/Black]"), "{ps}");
+    assert!(ps.contains("/Cyan << /HalftoneType 1 /Frequency 120 /Angle 30 "), "{ps}");
+    // The new document is RGB: its colors are written in CMYK.
+    assert!(ps.lines().any(|l| l.ends_with(" k")) && !ps.lines().any(|l| l.ends_with(" rg") || l.ends_with(" g")), "{ps}");
+    // The file reads back with the rectangle.
+    let back = vectorcraft_eps::import(ps.as_bytes()).unwrap();
+    assert!(!back.document.layers[0].children().unwrap().is_empty());
+    // PDF output has no request to the device and says so.
+    let v = s.execute("file.print", &json!({"settings": settings})).unwrap();
+    assert_eq!((v["pages"].clone(), v["format"].clone()), (json!(1), json!("pdf")));
+    assert!(v["warnings"].to_string().contains("only PostScript output asks"), "{v}");
+    // A job with every ink off prints nothing.
+    let off: Vec<Value> = ["Cyan", "Magenta", "Yellow", "Black"].iter().map(|n| json!({"name": n, "print": false})).collect();
+    let none = json!({"format": "postscript", "settings": {"output": {"mode": "inRipSeparations", "inks": off}}});
+    assert!(s.execute("file.print", &none).unwrap_err().to_string().contains("no ink is set to print"));
+}
+
+#[test]
+fn the_inks_of_refused_settings_are_still_listed() {
+    use crate::cmd::print::{PreviewArtCache, document_inks, preview_with_art};
+
+    let s = session(1);
+    let mut cache = PreviewArtCache::default();
+    for mode in ["separations", "inRipSeparations"] {
+        let bad = json!({"settings": {"output": {"mode": mode, "inks": [{"name": "Cyan", "print": false, "frequency": 0}]}}});
+        assert!(preview_with_art(&s, &bad, &mut cache).unwrap_err().to_string().contains("output.inks[Cyan].frequency"), "{mode}");
+        let inks = document_inks(&s, &bad, &mut cache).unwrap();
+        let names: Vec<_> = inks.as_array().unwrap().iter().map(|ink| ink["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Cyan", "Magenta", "Yellow", "Black"], "{mode}");
+        assert_eq!((inks[0]["print"].clone(), inks[0]["frequency"].clone()), (json!(false), json!(0.0)), "{mode}");
+    }
+    let composite = json!({"settings": {"output": {"mode": "composite"}}});
+    assert_eq!(document_inks(&s, &composite, &mut cache).unwrap(), Value::Null);
+}
+
+#[test]
 fn a_ps_path_prints_postscript_and_pdf_stays_the_default() {
     let mut s = session(1);
     let v = s.execute("file.print", &json!({})).unwrap();
@@ -93,6 +135,63 @@ fn transparency_is_flattened_for_postscript() {
     assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("flattened")), "{v}");
     assert!(!v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("opaque: EPS")), "{v}");
     assert_eq!(dsc(&ps, "Pages"), ["1"]);
+}
+
+/// A rectangle with an opacity mask made of a smaller gray rectangle, on the first artboard.
+fn masked_rectangle(s: &mut Session) -> Vec<u64> {
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    vec![art]
+}
+
+#[test]
+fn an_opacity_mask_in_a_symbol_instance_is_flattened_for_postscript() {
+    let opaque = |v: &Value| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("opaque: EPS"));
+    let flattened = |v: &Value| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("flattened"));
+    // The masked art on its own is flattened.
+    let mut s = session(1);
+    masked_rectangle(&mut s);
+    let (_, v) = print_ps(&mut s, json!({}));
+    assert!(flattened(&v) && !opaque(&v), "{v}");
+    // The same art as a symbol instance is flattened too, and nothing reaches the writer opaque.
+    let mut s = session(1);
+    let ids = masked_rectangle(&mut s);
+    s.execute("select.set", &json!({ "ids": ids })).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let (_, v) = print_ps(&mut s, json!({}));
+    assert!(flattened(&v), "the instance's mask is flattened: {v}");
+    assert!(!opaque(&v), "the instance's mask is not written opaque: {v}");
+}
+
+/// A dynamic symbol of one rectangle at `opacity`, placed as an instance that changes the
+/// rectangle's opacity to `changed`.
+fn instance_changing_opacity(opacity: f64, changed: f32) -> Session {
+    let mut s = session(1);
+    s.execute("transparency.set", &json!({ "opacity": opacity })).unwrap();
+    let ids = s.doc().unwrap().selection.objects.iter().map(|i| i.0).collect::<Vec<_>>();
+    let v = s.execute("symbol.new", &json!({"name": "Box", "ids": ids, "type": "dynamic", "keepArt": false})).unwrap();
+    let inst = vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let art = &s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Box").unwrap().art;
+    let path = if vectorcraft_doc::symbol_overrides::part(art, &[0]).is_some() { vec![0] } else { vec![] };
+    let st = s.active_mut().unwrap();
+    let n = std::sync::Arc::make_mut(&mut st.doc).node_mut(inst).unwrap();
+    n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path, opacity: Some(changed), ..Default::default() }];
+    s
+}
+
+#[test]
+fn an_instance_is_flattened_by_the_opacity_it_draws_its_art_at() {
+    let warned = |v: &Value, text: &str| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
+    // Opaque art that the instance draws at 50% is flattened.
+    let (_, v) = print_ps(&mut instance_changing_opacity(100.0, 0.5), json!({}));
+    assert!(warned(&v, "flattened") && !warned(&v, "opaque: EPS"), "the instance's opacity is flattened: {v}");
+    // Art at 50% that the instance draws opaque has nothing to flatten.
+    let (_, v) = print_ps(&mut instance_changing_opacity(50.0, 1.0), json!({}));
+    assert!(!warned(&v, "flattened") && !warned(&v, "opaque: EPS"), "the instance draws its art opaque: {v}");
 }
 
 #[test]

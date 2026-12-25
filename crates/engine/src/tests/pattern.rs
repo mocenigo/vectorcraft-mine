@@ -1,6 +1,6 @@
 //! Pattern swatches, pattern editing mode and Repeat, driven through `Session::execute`.
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{PATTERN_EDIT_LAYER, RepeatKind, TileType, pattern_paint};
@@ -606,7 +606,8 @@ fn cancel_new_pattern_forgets_its_paints_in_a_saved_copy() {
     s.execute("object.pattern.make", &json!({"name": "Tiles"})).unwrap();
     let layer = doc(&s).pattern_edit.as_ref().unwrap().layer;
     let tile = doc(&s).node(layer).unwrap().children().unwrap()[0].id;
-    s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Tiles"})).unwrap();
+    // An edit that paints the tile with its own pattern is refused, so the paint is set directly.
+    doc_mut(&mut s).node_mut(tile).unwrap().appearance.set_fill(pattern_paint("Tiles"));
     assert_eq!(s.execute("object.pattern.saveCopy", &json!({})).unwrap()["name"], "Tiles copy");
     s.execute("object.pattern.cancel", &json!({})).unwrap();
     let d = doc(&s);
@@ -614,6 +615,174 @@ fn cancel_new_pattern_forgets_its_paints_in_a_saved_copy() {
     assert_eq!(copy.art.len(), 1);
     assert!(copy.art[0].appearance.fill_paint().is_none());
     assert_eq!(pattern_uses(d, "Tiles"), 0);
+}
+
+/// The objects of the tile being edited.
+fn tile_art(s: &Session) -> Vec<NodeId> {
+    let layer = doc(s).pattern_edit.as_ref().unwrap().layer;
+    doc(s).node(layer).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+/// An edit that would make the tile art paint the pattern being edited is refused at once: as a
+/// fill or a stroke, and through another pattern, a symbol, an inline graphic in type or a brush.
+/// It changes nothing, new art's paints included, so Done still saves the tile.
+#[test]
+fn the_edited_tile_cant_paint_its_own_pattern() {
+    let mut s = session();
+    make_dots(&mut s);
+    let outside = rect(&mut s, 150.0, 150.0, 10.0, 10.0);
+    let dotted = rect(&mut s, 100.0, 100.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [dotted.0], "swatch": "Dots"})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "Dotted brush", "ids": [dotted.0]})).unwrap();
+    sel(&mut s, &[dotted]);
+    s.execute("object.pattern.make", &json!({"name": "Holds dots", "edit": false})).unwrap();
+    sel(&mut s, &[dotted]);
+    s.execute("symbol.new", &json!({"name": "Dotted"})).unwrap();
+    s.execute("object.pattern.edit", &json!({"name": "Dots"})).unwrap();
+    let tile = tile_art(&s)[0];
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let typed = id_of(&s.execute("text.create", &json!({"x": 2, "y": 8, "text": "Hi"})).unwrap());
+    let solid = rect(&mut s, 10.0, 10.0, 10.0, 10.0);
+    sel(&mut s, &[solid]);
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null, "params": {"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}}))
+        .unwrap();
+    let (before, steps, paint) = (doc(&s).clone(), s.doc().unwrap().history.undo.len(), s.paint.clone());
+    for (cmd, p) in [
+        ("paint.setFill", json!({"ids": [tile.0], "swatch": "Dots"})),
+        ("paint.setStroke", json!({"ids": [tile.0], "swatch": "Dots"})),
+        ("paint.setFill", json!({"ids": [tile.0], "swatch": "Holds dots"})),
+        ("symbol.place", json!({"name": "Dotted", "x": 5, "y": 5})),
+        ("text.insertInline", json!({"id": typed.0, "at": 0, "symbol": "Dotted"})),
+        ("brush.apply", json!({"name": "Dotted brush", "ids": [tile.0]})),
+        ("threeD.mapGraphic", json!({"symbol": "Dotted", "ids": [solid.0]})),
+    ] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("a pattern can't paint its own tile"), "{cmd} {p}: {err}");
+        assert_eq!(doc(&s), &before, "{cmd} {p}: the document stays");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{cmd} {p}: no undo step");
+        assert_eq!(s.paint, paint, "{cmd} {p}: new art's paints stay");
+    }
+    // Art outside the tile takes the pattern while it is edited.
+    s.execute("paint.setFill", &json!({"ids": [outside.0], "swatch": "Dots"})).unwrap();
+    assert!(is_pattern(&node(&s, outside).appearance.fill_paint(), "Dots"));
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#0000ff"})).unwrap();
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    let d = doc(&s);
+    assert!(d.pattern_edit.is_none());
+    let art = &d.pattern("Dots").unwrap().art;
+    assert_eq!(art.len(), 3, "the square, the type and the solid");
+    assert_eq!(art[0].appearance.fill_paint(), Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+}
+
+/// A shape drawn in the tile while new art's fill is the pattern being edited is refused, and it is
+/// drawn once another fill is picked. An unfilled line does not take that fill and is drawn at once.
+#[test]
+fn new_art_painted_with_the_edited_pattern_is_refused_until_another_paint_is_picked() {
+    let mut s = session();
+    make_dots(&mut s);
+    s.execute("object.pattern.edit", &json!({"name": "Dots"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+    let square = json!({"x": 5, "y": 5, "width": 3, "height": 3});
+    let err = s.execute("shape.rectangle", &square).unwrap_err().to_string();
+    assert!(err.contains("a pattern can't paint its own tile"), "{err}");
+    assert_eq!(tile_art(&s).len(), 1);
+    s.execute("shape.line", &json!({"x1": 1, "y1": 1, "x2": 9, "y2": 9, "fill": true})).unwrap_err();
+    s.execute("shape.line", &json!({"x1": 1, "y1": 1, "x2": 9, "y2": 9, "select": false})).unwrap();
+    assert_eq!(tile_art(&s).len(), 2, "the unfilled line alone");
+    s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("shape.rectangle", &square).unwrap();
+    assert_eq!(tile_art(&s).len(), 3);
+}
+
+/// A pattern whose stored tile already paints the pattern, as a file can hold through an inline
+/// graphic, opens for editing and takes edits. Once that paint is out, putting one in is refused.
+#[test]
+fn a_tile_that_already_paints_its_own_pattern_can_be_repaired() {
+    let mut s = session();
+    make_dots(&mut s);
+    let dotted = rect(&mut s, 100.0, 100.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [dotted.0], "swatch": "Dots"})).unwrap();
+    sel(&mut s, &[dotted]);
+    s.execute("symbol.new", &json!({"name": "Dotted"})).unwrap();
+    let typed = id_of(&s.execute("text.create", &json!({"x": 2, "y": 8, "text": "Hi"})).unwrap());
+    s.execute("text.insertInline", &json!({"id": typed.0, "at": 0, "symbol": "Dotted"})).unwrap();
+    let art = Arc::new(node(&s, typed));
+    doc_mut(&mut s).pattern_mut("Dots").unwrap().art.push(art);
+    s.execute("object.pattern.edit", &json!({"name": "Dots"})).unwrap();
+    let [square, words] = tile_art(&s)[..] else { panic!("the square and the type") };
+    s.execute("paint.setFill", &json!({"ids": [square.0], "color": "#0000ff"})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [words.0]})).unwrap();
+    let err = s.execute("paint.setFill", &json!({"ids": [square.0], "swatch": "Dots"})).unwrap_err().to_string();
+    assert!(err.contains("a pattern can't paint its own tile"), "{err}");
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().art.len(), 1);
+}
+
+/// Only the art that Done stores is the tile: the editing layer's own fill and a ruler guide on
+/// that layer may name the pattern.
+#[test]
+fn the_editing_layer_and_its_ruler_guides_are_not_the_tile() {
+    let mut s = session();
+    make_dots(&mut s);
+    s.execute("object.pattern.edit", &json!({"name": "Dots"})).unwrap();
+    let layer = doc(&s).pattern_edit.as_ref().unwrap().layer;
+    s.execute("guide.add", &json!({"vertical": false, "pos": 5})).unwrap();
+    let guide = doc(&s).ruler_guides()[0].id.unwrap();
+    for (what, id) in [("the layer", layer), ("the guide", guide)] {
+        s.edit("Fill Color", |d, _| {
+            d.node_mut(id).unwrap().appearance.set_fill(pattern_paint("Dots"));
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    let art = &doc(&s).pattern("Dots").unwrap().art;
+    assert!(art.len() == 1 && !is_pattern(&art[0].appearance.fill_paint(), "Dots"), "the tile is the square alone");
+}
+
+/// A ruler guide on a sublayer of the editing layer is not tile art either: it may name the
+/// pattern, a move of the art alone moves the tile with it, and neither Save a Copy nor Done stores
+/// it. The art on that sublayer is still refused the pattern.
+#[test]
+fn a_ruler_guide_on_a_sublayer_of_the_editing_layer_is_not_the_tile() {
+    let mut s = session();
+    make_dots(&mut s);
+    s.execute("object.pattern.edit", &json!({"name": "Dots"})).unwrap();
+    let layer = doc(&s).pattern_edit.as_ref().unwrap().layer;
+    let square = tile_art(&s)[0];
+    let sub = id_of(&s.execute("layer.newSublayer", &json!({"parent": layer.0})).unwrap());
+    s.edit("Move to Sublayer", |d, _| {
+        let art = d.remove(square)?;
+        d.insert(Some(sub), usize::MAX, (*art).clone())?;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 5, "layer": sub.0})).unwrap();
+    let guide = doc(&s).ruler_guides()[0].id.unwrap();
+    s.edit("Fill Color", |d, _| {
+        d.node_mut(guide).unwrap().appearance.set_fill(pattern_paint("Dots"));
+        Ok(())
+    })
+    .expect("the guide may name the pattern");
+    let err = s.execute("paint.setFill", &json!({"ids": [square.0], "swatch": "Dots"})).unwrap_err().to_string();
+    assert!(err.contains("a pattern can't paint its own tile"), "{err}");
+
+    s.execute("pattern.options", &json!({"moveTileWithArt": true})).unwrap();
+    let start = doc(&s).pattern("Dots").unwrap().tile;
+    sel(&mut s, &[square]);
+    s.execute("object.move", &json!({"dx": 4, "dy": 0})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().tile, start + craft_geom::Vec2::new(4.0, 0.0), "all of the art moved");
+
+    s.execute("object.pattern.saveCopy", &json!({"name": "Copy"})).unwrap();
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    for name in ["Copy", "Dots"] {
+        let art = &doc(&s).pattern(name).unwrap().art;
+        assert_eq!(art.len(), 1, "{name}: the sublayer");
+        let kept = art[0].children().unwrap();
+        assert!(kept.len() == 1 && !kept[0].is_ruler_guide(), "{name}: the square without the guide");
+    }
+    assert_eq!(doc(&s).ruler_guides().len(), 1, "the guide stays in the document");
 }
 
 /// Canceling a new pattern also clears its paints in type, opacity mask art, symbol definitions,
@@ -648,7 +817,7 @@ fn cancel_new_pattern_forgets_hidden_paints_and_new_art_defaults() {
         unit_box: true,
     });
     let attrs = json!({"fill": p, "stroke": p, "size": 12});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Char".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Char", attrs.as_object().unwrap().clone()));
     if let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) {
         text.runs[0].style.fill = p.clone();
     }
@@ -1052,7 +1221,7 @@ fn paint_outside_the_layers(s: &mut Session, name: &str) {
         unit_box: true,
     });
     let attrs = json!({"fill": p});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Char".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Char", attrs.as_object().unwrap().clone()));
     if let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) {
         text.runs[0].style.fill = p.clone();
     }
@@ -1268,6 +1437,490 @@ fn transforms_without_transform_objects_move_only_the_pattern() {
     }
 }
 
+/// With Transform Objects off, a transform that has no pattern tiles to move leaves the document,
+/// its undo and redo steps, its saved state and what Transform Again repeats as they are, also as a
+/// preview. A copy, and tiles in one of the objects, still record one step.
+#[test]
+fn transforms_without_transform_objects_record_no_step_when_no_tiles_move() {
+    let commands = [
+        ("object.move", json!({"dx": 5, "dy": 0})),
+        ("object.nudge", json!({"dx": 1, "dy": 0})),
+        ("object.rotate", json!({"angle": 30})),
+        ("object.scale", json!({"sx": 200})),
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.shear", json!({"angle": 20})),
+        ("object.transform", json!({"matrix": [2, 0, 0, 2, 5, 7]})),
+        ("object.setBounds", json!({"width": 90})),
+        ("object.transformEach", json!({"moveH": 10, "rotate": 30})),
+    ];
+    let with = |p: &Value, patterns: bool, copy: bool| {
+        let mut p = p.clone();
+        (p["objects"], p["patterns"]) = (json!(false), json!(patterns));
+        if copy {
+            p["copy"] = json!(true);
+        }
+        p
+    };
+    let mut s = session();
+    make_dots(&mut s);
+    let tiled = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tiled.0], "swatch": "Dots"})).unwrap();
+    let plain = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [plain.0], "color": "#336699"})).unwrap();
+    // A step to redo, and a document that counts as saved.
+    rect(&mut s, 300.0, 300.0, 10.0, 10.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let start = crate::tests::history(&s);
+    assert_eq!((start.1, start.2), (1, false));
+    let before = s.doc().unwrap().doc.clone();
+    for (ids, patterns) in [(vec![plain], true), (vec![plain], false), (vec![tiled, plain], false)] {
+        sel(&mut s, &ids);
+        for (cmd, p) in &commands {
+            let p = with(p, patterns, false);
+            s.execute(cmd, &p).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{cmd} {p}: the document");
+            assert_eq!(crate::tests::history(&s), start, "{cmd} {p}");
+        }
+        for cmd in ["object.transform", "object.transformEach"] {
+            let (_, p) = commands.iter().find(|(c, _)| *c == cmd).unwrap();
+            s.begin_interaction("Preview").unwrap();
+            s.preview(cmd, &with(p, patterns, false)).unwrap();
+            s.commit_interaction().unwrap();
+            assert_eq!(crate::tests::history(&s), start, "a preview of {cmd}");
+        }
+    }
+
+    // Transform Again has nothing to repeat, and then keeps the transform before one that changed
+    // nothing.
+    let e = s.execute("object.transformAgain", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no previous transform"), "{e}");
+    sel(&mut s, &[tiled]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let left = |s: &Session| node(s, tiled).geometric_bounds().unwrap().x0;
+    for (cmd, p) in &commands {
+        sel(&mut s, &[plain]);
+        s.execute(cmd, &with(p, true, false)).unwrap();
+        sel(&mut s, &[tiled]);
+        let x = left(&s);
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert!((left(&s) - x - 3.0).abs() < 1e-9, "{cmd}: the move of the art repeats");
+    }
+
+    for (cmd, p) in &commands {
+        sel(&mut s, &[tiled, plain]);
+        let (was, steps) = (node(&s, tiled), crate::tests::history(&s).0);
+        s.execute(cmd, &with(p, true, false)).unwrap();
+        assert_ne!(node(&s, tiled).appearance.fill_paint(), was.appearance.fill_paint(), "{cmd}: the tiles");
+        assert_eq!(crate::tests::history(&s).0, steps + 1, "{cmd}: tiles in one object");
+        if *cmd != "object.setBounds" {
+            sel(&mut s, &[plain]);
+            s.execute(cmd, &with(p, false, true)).unwrap();
+            assert_eq!(crate::tests::history(&s).0, steps + 2, "{cmd}: a copy");
+        }
+    }
+}
+
+/// Point type at an angle and stretched, its characters filled and stroked with "Dots", each with a
+/// placement of its own.
+fn patterned_type(s: &mut Session) -> NodeId {
+    let id = id_of(&s.execute("text.create", &json!({"x": 40, "y": 60, "text": "Dots", "size": 48})).unwrap());
+    s.execute("object.transform", &json!({"ids": [id.0], "matrix": [2, 1, -1, 3, 20, 10]})).unwrap();
+    edit_node(s, id, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+        for r in &mut t.runs {
+            r.style.fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) };
+            r.style.stroke = pattern_paint("Dots");
+            r.style.stroke_width = 1.0;
+        }
+    });
+    id
+}
+
+fn edit_node(s: &mut Session, id: NodeId, f: impl FnOnce(&mut Node)) {
+    f(std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(id).unwrap());
+}
+
+/// Where the document has the tiles on the characters of type `n`: the fill's and the stroke's.
+fn character_tiles(n: &Node) -> [Affine; 2] {
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    [&t.runs[0].style.fill, &t.runs[0].style.stroke].map(|p| {
+        let Paint::Pattern { xf, .. } = p else { panic!("not a pattern: {p:?}") };
+        t.xf * *xf
+    })
+}
+
+/// Asserts that the tiles on the characters are those of `before` moved by `m` in the document, and
+/// that the type itself is where it was.
+#[track_caller]
+fn assert_only_tiles_moved(after: &Node, before: &Node, m: Affine, why: &str) {
+    let place = |n: &Node| {
+        let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+        t.xf
+    };
+    assert_eq!(place(after), place(before), "{why}: the type stays");
+    for (now, was) in character_tiles(after).into_iter().zip(character_tiles(before)) {
+        let (now, want) = (now.as_coeffs(), (m * was).as_coeffs());
+        assert!(now.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{why}: {now:?}, not {want:?}");
+    }
+}
+
+/// With Transform Objects off and Transform Patterns on, the transform commands and
+/// `pattern.transform` move the tiles on the characters of type as far as they move those of a path,
+/// whatever the type's own transform is, and the type stays. With both off nothing moves.
+#[test]
+fn transforms_of_patterns_alone_move_the_tiles_on_characters() {
+    let mut s = session();
+    make_dots(&mut s);
+    let id = patterned_type(&mut s);
+    sel(&mut s, &[id]);
+    let step = s.prefs.keyboard_increment;
+    for (cmd, mut p, m) in [
+        ("object.move", json!({"dx": 5, "dy": 7}), Affine::translate((5.0, 7.0))),
+        ("object.transformAgain", json!({}), Affine::translate((5.0, 7.0))),
+        ("object.nudge", json!({"dx": 1, "dy": 0}), Affine::translate((step, 0.0))),
+        ("object.scale", json!({"sx": 200, "origin": [0, 0], "basis": "page"}), Affine::scale(2.0)),
+        ("object.reflect", json!({"axis": "vertical", "origin": [0, 0], "basis": "page"}), Affine::scale_non_uniform(-1.0, 1.0)),
+        ("object.transformEach", json!({"moveH": 10}), Affine::translate((10.0, 0.0))),
+        ("pattern.transform", json!({"matrix": [0, 1, -1, 0, 6, 0]}), Affine::new([0.0, 1.0, -1.0, 0.0, 6.0, 0.0])),
+    ] {
+        let before = node(&s, id);
+        if !["object.transformAgain", "pattern.transform"].contains(&cmd) {
+            p["objects"] = json!(false);
+            p["patterns"] = json!(false);
+            s.execute(cmd, &p).unwrap();
+            assert_only_tiles_moved(&node(&s, id), &before, Affine::IDENTITY, &format!("{cmd}: neither transforms"));
+            p["patterns"] = json!(true);
+        }
+        let steps = crate::tests::history(&s).0;
+        let r = s.execute(cmd, &p).unwrap();
+        if cmd == "pattern.transform" {
+            assert_eq!(r["count"], 1);
+        }
+        assert_only_tiles_moved(&node(&s, id), &before, m, cmd);
+        assert_eq!(crate::tests::history(&s).0, steps + 1, "{cmd}: one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_only_tiles_moved(&node(&s, id), &before, Affine::IDENTITY, &format!("{cmd} undone"));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_only_tiles_moved(&node(&s, id), &before, m, &format!("{cmd} redone"));
+    }
+}
+
+/// A script's `translate` with only its pattern arguments on moves the tiles on characters, up for a
+/// positive `deltaY`.
+#[test]
+fn a_script_translate_of_patterns_alone_moves_the_tiles_on_characters() {
+    let mut s = session();
+    make_dots(&mut s);
+    let id = patterned_type(&mut s);
+    let before = node(&s, id);
+    let source = "app.activeDocument.pageItems[0].translate(5, 7, false, true, false, true);";
+    s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+    assert_only_tiles_moved(&node(&s, id), &before, Affine::translate((5.0, -7.0)), "translate");
+}
+
+/// A transform of the type with its patterns moves the tiles on its characters once, with the type.
+#[test]
+fn the_tiles_on_characters_move_once_with_the_type() {
+    let mut s = session();
+    make_dots(&mut s);
+    let id = patterned_type(&mut s);
+    sel(&mut s, &[id]);
+    let before = character_tiles(&node(&s, id));
+    s.execute("object.move", &json!({"dx": 5, "dy": 7, "patterns": true})).unwrap();
+    let after = character_tiles(&node(&s, id));
+    assert!(!before.is_empty() && after.len() == before.len());
+    for (now, was) in after.into_iter().zip(before) {
+        let want = Affine::translate((5.0, 7.0)) * was;
+        for (a, b) in now.as_coeffs().into_iter().zip(want.as_coeffs()) {
+            assert!((a - b).abs() < 1e-6, "{now:?}, not {want:?}");
+        }
+    }
+}
+
+/// Type in a group and in the art of a linked opacity mask has its tiles moved with the group's; type
+/// in an unlinked mask does not.
+#[test]
+fn transforms_of_patterns_alone_reach_type_in_groups_and_linked_masks() {
+    let mut s = session();
+    make_dots(&mut s);
+    let id = patterned_type(&mut s);
+    let other = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    let before = node(&s, id);
+    for linked in [true, false] {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(before.clone(), true) };
+        edit_node(&mut s, other, |n| n.extras_mut().mask = Some(Box::new(mask)));
+        let masked = |s: &Session| (*node(s, other).extras().mask.as_ref().unwrap().art).clone();
+        sel(&mut s, &[other]);
+        s.execute("object.move", &json!({"dx": 5, "dy": 7, "objects": false, "patterns": true})).unwrap();
+        let m = if linked { Affine::translate((5.0, 7.0)) } else { Affine::IDENTITY };
+        assert_only_tiles_moved(&masked(&s), &before, m, &format!("linked: {linked}"));
+    }
+    sel(&mut s, &[id, other]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let before = node(&s, id);
+    sel(&mut s, &[group]);
+    s.execute("object.move", &json!({"dx": 5, "dy": 7, "objects": false, "patterns": true})).unwrap();
+    assert_only_tiles_moved(&node(&s, id), &before, Affine::translate((5.0, 7.0)), "in a group");
+    // The type is given with its group, and moves its tiles once.
+    let before = node(&s, id);
+    let r = s.execute("pattern.transform", &json!({"ids": [group.0, id.0], "matrix": [1, 0, 0, 1, 5, 7]})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_only_tiles_moved(&node(&s, id), &before, Affine::translate((5.0, 7.0)), "with its group");
+}
+
+/// Where the tiles of the pattern fill of `n` are placed.
+fn fill_tiles(n: &Node) -> Affine {
+    let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("not a pattern fill") };
+    xf
+}
+
+/// The art of the opacity mask of `n`.
+fn mask_art(n: &Node) -> Node {
+    (*n.extras().mask.as_ref().unwrap().art).clone()
+}
+
+/// `pattern.transform` moves and counts the tiles in the art of a linked opacity mask, the linked
+/// mask of that art included, with those of the object, once each and as one undo step. The tiles in
+/// an unlinked mask stay and are not counted.
+#[test]
+fn pattern_transform_moves_the_tiles_in_linked_masks() {
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tile.0, masked.0], "swatch": "Dots"})).unwrap();
+    let mut art = node(&s, tile);
+    art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(node(&s, text), true)));
+    sel(&mut s, &[masked]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let (matrix, m) = (json!([2, 0, 0, 2, 5, 7]), Affine::new([2.0, 0.0, 0.0, 2.0, 5.0, 7.0]));
+    for linked in [true, false] {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art.clone(), true) };
+        edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+        for ids in [vec![masked.0], vec![group.0, masked.0, group.0]] {
+            let before = node(&s, masked);
+            let steps = crate::tests::history(&s).0;
+            let r = s.execute("pattern.transform", &json!({"ids": ids, "matrix": matrix})).unwrap();
+            let why = format!("linked: {linked}, ids {ids:?}");
+            assert_eq!(r["count"], if linked { 3 } else { 1 }, "{why}");
+            assert_eq!(crate::tests::history(&s).0, steps + 1, "{why}: one undo step");
+            let after = node(&s, masked);
+            assert_eq!(after.geometric_bounds(), before.geometric_bounds(), "{why}: the object stays");
+            assert_eq!(fill_tiles(&after), m * fill_tiles(&before), "{why}: the object's tiles");
+            let by = if linked { m } else { Affine::IDENTITY };
+            let (now, was) = (mask_art(&after), mask_art(&before));
+            assert_eq!(now.geometric_bounds(), was.geometric_bounds(), "{why}: the mask's art stays");
+            assert_eq!(fill_tiles(&now), by * fill_tiles(&was), "{why}: the tiles of the mask's art");
+            assert_only_tiles_moved(&mask_art(&now), &mask_art(&was), by, &why);
+        }
+    }
+}
+
+/// `object.transform` of an object listed twice in `ids` moves it, or with `objects` off its tiles,
+/// once, as a fill and on characters.
+#[test]
+fn an_object_listed_twice_transforms_its_tiles_once() {
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let big = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [big.0], "swatch": "Dots"})).unwrap();
+    let m = Affine::translate((5.0, 7.0));
+    let ids = json!([text.0, big.0, text.0, big.0]);
+    let (type_before, big_before) = (node(&s, text), node(&s, big));
+    let r = s.execute("object.transform", &json!({"ids": ids, "matrix": m.as_coeffs(), "objects": false, "patterns": true})).unwrap();
+    assert_eq!(r["ids"], json!([text.0, big.0]));
+    assert_only_tiles_moved(&node(&s, text), &type_before, m, "on characters");
+    assert_eq!(fill_tiles(&node(&s, big)), m * fill_tiles(&big_before), "the fill's tiles");
+    assert_eq!(node(&s, big).geometric_bounds(), big_before.geometric_bounds(), "the object stays");
+    s.execute("object.transform", &json!({"ids": ids, "matrix": m.as_coeffs(), "patterns": true})).unwrap();
+    assert_eq!(node(&s, big).geometric_bounds(), Some(Rect::new(105.0, 107.0, 155.0, 157.0)), "the object moves once");
+}
+
+/// A script's `translate` with only its pattern arguments on moves the tiles in the art of a linked
+/// opacity mask of an object without a pattern of its own.
+#[test]
+fn a_script_translate_of_patterns_alone_moves_the_tiles_in_a_linked_mask() {
+    let mut s = session();
+    make_dots(&mut s);
+    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
+    let art = node(&s, tile);
+    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [masked.0], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [masked.0], "none": true})).unwrap();
+    for linked in [true, false] {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art.clone(), true) };
+        edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+        let source = "app.activeDocument.pageItems[0].translate(5, 7, false, true, false, true);";
+        s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        let by = if linked { Affine::translate((5.0, -7.0)) } else { Affine::IDENTITY };
+        assert_eq!(fill_tiles(&mask_art(&node(&s, masked))), by * fill_tiles(&art), "linked: {linked}");
+    }
+}
+
+/// `pattern.transform` that moves no tiles (objects without a pattern, a pattern in an unlinked mask
+/// only, the identity matrix, type flattened to a line) records no undo step: the step to redo stays
+/// and the document stays unmodified. It still counts the objects with a pattern. One that moves tiles
+/// is one step.
+#[test]
+fn a_pattern_transform_that_moves_no_tiles_records_no_undo_step() {
+    use crate::tests::history;
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let plain = rect(&mut s, 10.0, 200.0, 50.0, 50.0);
+    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
+    let mask = vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(node(&s, tile), true) };
+    edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+    sel(&mut s, &[plain]);
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let start = history(&s);
+    assert_eq!((start.1, start.2), (1, false), "a step to redo, and nothing to save");
+    let (moved, identity) = (json!([2, 0, 0, 2, 5, 7]), json!([1, 0, 0, 1, 0, 0]));
+    for (why, p, count) in [
+        ("the selected object has no pattern", json!({"matrix": moved}), 0),
+        ("no object has a pattern", json!({"ids": [plain.0, masked.0], "matrix": moved}), 0),
+        ("the identity on a path", json!({"ids": [tile.0], "matrix": identity}), 1),
+        ("the identity on turned type", json!({"ids": [text.0], "matrix": identity}), 1),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("pattern.transform", &p).unwrap();
+        assert_eq!(r["count"], count, "{why}");
+        assert_eq!(history(&s), start, "{why}");
+        assert!(s.doc().unwrap().doc == before, "{why}: the document stays");
+    }
+    let r = s.execute("pattern.transform", &json!({"ids": [plain.0, tile.0], "matrix": moved})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(history(&s), (start.0 + 1, 0, true), "the tiles of one object move");
+    // The tiles on type flattened to a line have no place to move to.
+    edit_node(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+        t.xf = Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    });
+    let before = history(&s);
+    let r = s.execute("pattern.transform", &json!({"ids": [text.0], "matrix": moved})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(history(&s), before, "flattened type");
+}
+
+/// With Transform Objects off, a transform of type flattened to a line, whose tiles have no place to
+/// move to, records no undo step, and neither does Transform Each to the size that the only object
+/// with tiles already has, whatever the size of the others is.
+#[test]
+fn transforms_of_patterns_alone_that_leave_every_tile_record_no_undo_step() {
+    use crate::tests::history;
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let tiled = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tiled.0], "swatch": "Dots"})).unwrap();
+    let plain = rect(&mut s, 200.0, 100.0, 100.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [plain.0], "color": "#336699"})).unwrap();
+    edit_node(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+        t.xf = Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    });
+    let resize = |width: f64| json!({"relative": false, "scaleH": width, "objects": false, "patterns": true});
+    let (before, start) = (s.doc().unwrap().doc.clone(), history(&s));
+    for (ids, cmd, p) in [
+        (vec![text], "object.move", json!({"dx": 5, "dy": 0, "objects": false, "patterns": true})),
+        (vec![text], "object.nudge", json!({"dx": 1, "dy": 0, "objects": false, "patterns": true})),
+        (vec![text], "object.transformEach", json!({"moveH": 10, "objects": false, "patterns": true})),
+        (vec![tiled, plain], "object.transformEach", resize(50.0)),
+    ] {
+        sel(&mut s, &ids);
+        s.execute(cmd, &p).unwrap();
+        assert!(s.doc().unwrap().doc == before, "{cmd} {p}: the document stays");
+        assert_eq!(history(&s), start, "{cmd} {p}");
+    }
+    s.execute("object.transformEach", &resize(100.0)).unwrap();
+    assert_ne!(fill_tiles(&node(&s, tiled)), fill_tiles(before.node(tiled).unwrap()), "the tiles of the other size");
+    assert_eq!(history(&s).0, start.0 + 1, "one undo step");
+    // The journal still holds the preference that a move of the flattened type followed.
+    sel(&mut s, &[text]);
+    for on in [true, false] {
+        s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": on})).unwrap();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0, "objects": false})).unwrap();
+        let (cmd, p) = s.journal.last().unwrap();
+        assert_eq!((cmd.as_str(), &p["patterns"]), ("object.move", &json!(on)));
+    }
+}
+
+/// A transform that would give a pattern placement a number too large to store is refused, whether
+/// the pattern is an object's own, on the characters of type or in the art of a linked opacity mask:
+/// the document and its undo history stay as they were, and it opens again once saved.
+#[test]
+fn a_transform_past_what_a_pattern_placement_can_store_is_refused() {
+    use crate::tests::history;
+    for target in ["a path", "type", "a linked mask"] {
+        for again in ["pattern.transform", "object.transform", "object.transformAgain"] {
+            let mut s = session();
+            make_dots(&mut s);
+            let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+            s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
+            let id = match target {
+                "type" => patterned_type(&mut s),
+                "a linked mask" => {
+                    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+                    let mask = vectorcraft_doc::OpacityMask::new(node(&s, tile), true);
+                    edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+                    masked
+                }
+                _ => tile,
+            };
+            sel(&mut s, &[id]);
+            let why = format!("{target}, {again}");
+            let huge = json!({"matrix": [1e200, 0, 0, 1e200, 0, 0], "objects": false, "patterns": true});
+            let at = node(&s, id);
+            s.execute("object.transform", &huge).unwrap();
+            assert_ne!(node(&s, id), at, "{why}: the first one is stored");
+            let (before, steps) = (s.doc().unwrap().doc.clone(), history(&s));
+            let p = match again {
+                "pattern.transform" => json!({"matrix": huge["matrix"]}),
+                "object.transform" => huge,
+                _ => json!({}),
+            };
+            let e = s.execute(again, &p).unwrap_err().to_string();
+            assert!(e.contains("coordinates out of range"), "{why}: {e}");
+            assert!(s.doc().unwrap().doc == before, "{why}: the document stays");
+            assert_eq!(history(&s), steps, "{why}");
+            assert!(vectorcraft_format::load(&vectorcraft_format::save(&before, false)).is_ok(), "{why}");
+        }
+    }
+}
+
+/// Type in the unlinked mask of a graph's copy of a design has its tiles moved with the graph's, and
+/// out of a graph they stay.
+#[test]
+fn transforms_of_patterns_alone_reach_type_in_the_masks_of_graph_designs() {
+    for in_graph in [true, false] {
+        let mut s = session();
+        make_dots(&mut s);
+        let id = patterned_type(&mut s);
+        let copy = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+        let before = node(&s, id);
+        sel(&mut s, &[copy]);
+        let graph = id_of(&s.execute("object.group", &json!({})).unwrap());
+        edit_node(&mut s, copy, |n| {
+            let mut e = n.extras_mut();
+            e.graph_design_art = true;
+            e.mask = Some(Box::new(vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(before.clone(), true) }));
+        });
+        edit_node(&mut s, graph, |n| n.extras_mut().graph = in_graph.then(Box::default));
+        let moves = [(graph, Affine::translate((5.0, 7.0)))];
+        crate::cmd::transform_character_tiles(std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc), &moves);
+        let m = if in_graph { moves[0].1 } else { Affine::IDENTITY };
+        assert_only_tiles_moved(&node(&s, copy).extras().mask.as_ref().unwrap().art, &before, m, &format!("in a graph: {in_graph}"));
+    }
+}
+
 #[test]
 fn selection_backquote_drag_changes_pattern_fill_and_stroke_without_moving_mixed_art() {
     let mut s = session();
@@ -1297,6 +1950,58 @@ fn selection_backquote_drag_changes_pattern_fill_and_stroke_without_moving_mixed
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(node(&s, patterned), before_patterned);
     assert_eq!(node(&s, solid), before_solid);
+}
+
+#[test]
+fn selection_ctrl_shift_drag_links_pattern_and_art_without_changing_preferences() {
+    let mut s = session();
+    make_dots(&mut s);
+    let id = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        s.execute(cmd, &json!({"ids": [id.0], "swatch": "Dots"})).unwrap();
+    }
+    s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": false})).unwrap();
+    sel(&mut s, &[id]);
+    let original = node(&s, id);
+    let history = crate::tests::history(&s).0;
+    let v = ViewInfo { show_bbox: false, ..Default::default() };
+    s.select_tool("selection", v).unwrap();
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    assert!(
+        !s.press_lends_tool(&PointerEvent::new(PointerKind::Down, 125.0, 125.0).with_mods(chord), v),
+        "the patterned object keeps the Selection tool"
+    );
+    let gesture = |s: &mut Session, start, drag_mods, up_mods| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, start, 125.0).with_mods(drag_mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, start + 20.0, 125.0).with_mods(drag_mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, start + 20.0, 125.0).with_mods(up_mods), v).unwrap();
+    };
+    let tile_x = |s: &Session| {
+        let n = node(s, id);
+        [n.appearance.fill_paint(), n.appearance.stroke_paint()].map(|paint| {
+            let Paint::Pattern { xf, .. } = paint else { panic!("pattern paint expected") };
+            xf.as_coeffs()[4]
+        })
+    };
+    let original_x = original.geometric_bounds().unwrap().x0;
+    let start_tiles = tile_x(&s);
+    gesture(&mut s, 125.0, chord, chord);
+    assert_eq!(node(&s, id).geometric_bounds().unwrap().x0, original_x + 20.0);
+    assert_eq!(tile_x(&s), start_tiles.map(|x| x + 20.0));
+    assert!(!s.prefs.transform_pattern_tiles);
+    assert_eq!(crate::tests::history(&s).0, history + 1);
+    // A subsequent ordinary drag moves the path while its linked placement stays put.
+    gesture(&mut s, 145.0, Mods::default(), Mods::default());
+    assert_eq!(node(&s, id).geometric_bounds().unwrap().x0, original_x + 40.0);
+    assert_eq!(tile_x(&s), start_tiles.map(|x| x + 20.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, id), original);
+    // Releasing the chord before mouse-up restores the preference for that same move.
+    gesture(&mut s, 125.0, chord, Mods::default());
+    assert_eq!(node(&s, id).geometric_bounds().unwrap().x0, original_x + 20.0);
+    assert_eq!(tile_x(&s), start_tiles);
+    assert!(!s.prefs.transform_pattern_tiles);
 }
 
 #[test]
@@ -1706,6 +2411,41 @@ fn grid_repeat_and_options() {
     assert_eq!(spec.expand(None).len(), 8);
 }
 
+/// A `gridType` without a `brickOffset` leaves each selected brick grid its own offset, also when it changes between the
+/// two brick types, and gives a plain grid an offset of 0.5. A `brickOffset` goes to every grid.
+#[test]
+fn a_grid_type_alone_keeps_each_brick_offset() {
+    let mut s = session();
+    let repeats = [None, Some(0.25), Some(0.75)].map(|offset| {
+        let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        sel(&mut s, &[r]);
+        let id = id_of(&s.execute("object.repeat.grid", &json!({})).unwrap());
+        if let Some(offset) = offset {
+            s.execute("object.repeat.options", &json!({"gridType": "brickByRow", "brickOffset": offset})).unwrap();
+        }
+        id
+    });
+    sel(&mut s, &repeats);
+    let grid_types = |s: &Session| {
+        repeats.map(|id| {
+            let NodeKind::Repeat(spec) = node(s, id).kind else { panic!("not a repeat") };
+            let RepeatKind::Grid { grid_type, .. } = spec.kind else { panic!("not a grid") };
+            grid_type
+        })
+    };
+    assert_eq!(grid_types(&s), [TileType::Grid, TileType::BrickByRow { offset: 0.25 }, TileType::BrickByRow { offset: 0.75 }]);
+    s.execute("object.repeat.options", &json!({"gridType": "brickByRow"})).unwrap();
+    assert_eq!(grid_types(&s), [0.5, 0.25, 0.75].map(|offset| TileType::BrickByRow { offset }));
+    s.execute("object.repeat.options", &json!({"gridType": "brickByColumn"})).unwrap();
+    assert_eq!(grid_types(&s), [0.5, 0.25, 0.75].map(|offset| TileType::BrickByColumn { offset }));
+    s.execute("object.repeat.options", &json!({"gridType": "brickByColumn", "brickOffset": 0.1})).unwrap();
+    assert_eq!(grid_types(&s), [TileType::BrickByColumn { offset: 0.1 }; 3]);
+    // A hex or plain grid stores no offset, so a brick type after one starts at 0.5.
+    s.execute("object.repeat.options", &json!({"gridType": "hexByRow"})).unwrap();
+    s.execute("object.repeat.options", &json!({"gridType": "brickByRow"})).unwrap();
+    assert_eq!(grid_types(&s), [TileType::BrickByRow { offset: 0.5 }; 3]);
+}
+
 #[test]
 fn mirror_repeat_reflects() {
     let mut s = session();
@@ -1732,6 +2472,30 @@ fn switching_repeat_kind_keeps_source() {
     let NodeKind::Repeat(spec) = node(&s, id).kind else { panic!() };
     assert!(matches!(spec.kind, RepeatKind::Grid { .. }));
     assert_eq!(spec.source[0].id, r);
+}
+
+#[test]
+fn explicitly_nesting_repeats_keeps_each_repeat_live() {
+    let mut s = session();
+    let source = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[source]);
+    let radial = id_of(&s.execute("object.repeat.radial", &json!({"instances": 3})).unwrap());
+    let grid = id_of(&s.execute("object.repeat.grid", &json!({"nest": true, "rows": 2, "cols": 2})).unwrap());
+    assert_ne!(grid, radial);
+    let NodeKind::Repeat(spec) = node(&s, grid).kind else { panic!("the outer grid is live") };
+    assert!(matches!(spec.kind, RepeatKind::Grid { .. }));
+    assert_eq!(spec.source[0].id, radial);
+    assert!(
+        matches!(&spec.source[0].kind, NodeKind::Repeat(inner) if matches!(inner.kind, RepeatKind::Radial { instances: 3, .. }) && inner.source[0].id == source)
+    );
+    let mirrored = id_of(&s.execute("object.repeat.mirror", &json!({"nest": true})).unwrap());
+    let NodeKind::Repeat(spec) = node(&s, mirrored).kind else { panic!("the outer mirror is live") };
+    assert!(matches!(spec.kind, RepeatKind::Mirror { .. }));
+    assert_eq!(spec.source[0].id, grid);
+    assert!(s.execute("object.repeat.radial", &json!({"nest": "true"})).is_err());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [grid]);
+    assert!(matches!(node(&s, grid).kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Grid { .. })));
 }
 
 #[test]

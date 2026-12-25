@@ -180,6 +180,7 @@ fn a_framed_run_waits_at_each_dialog_and_takes_the_persons_answer() {
         color: None,
         cmyk_document: false,
         profiles: (None, None),
+        picker_document: None,
     };
     assert_eq!(s.script_dialog(), Some(want));
     assert!(!s.script_answer(DialogAnswer::Ok), "an answer for another kind of dialog is refused");
@@ -193,6 +194,126 @@ fn a_framed_run_waits_at_each_dialog_and_takes_the_persons_answer() {
     assert_eq!(r["log"], json!([[true, "Ann"]]));
     assert_eq!(s.documents()[0].history.undo.last().unwrap().label, "Run Script", "a finished run is one undo step");
     assert_eq!(r["dialogs"][1]["answer"], "Ann");
+}
+
+/// A run goes on with the file access of the caller that answers its dialog as well: inside the automation roots after an
+/// answer given in them, and as it began after a person's.
+#[test]
+fn a_run_goes_on_in_the_scope_of_the_caller_that_answers_its_dialog() {
+    let dir = vectorcraft_testkit::TempDir::new("script-dialog-scope");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    let window = "var w = new Window('dialog', 'Go?'); w.add('button', undefined, 'OK'); w.show();";
+    for waits in ["confirm('Go?');", window, "File.openDialog('Go?');"] {
+        for confined in [true, false] {
+            let mut s = one_doc();
+            framed(&mut s, &format!("var t = Folder.temp.fsName + '/t.svg'; {waits} vc.run('document.export', {{path: t, format: 'svg'}});"));
+            let window = s.script_window().map(|w| w.find("OK").expect("the dialog's button"));
+            crate::file_access::confine(roots.as_ref().filter(|_| confined), || match window {
+                Some(ok) => s.script_window_answer(crate::script::UiEvent::Click(ok)).unwrap(),
+                None if s.script_picker().is_some() => assert!(s.script_pick(crate::script::files::PickAnswer::Deny)),
+                None => assert!(s.script_answer(DialogAnswer::Confirm(true))),
+            });
+            let r = pump(&mut s).expect("the run ends");
+            assert_eq!(r.is_err(), confined, "a file outside the roots is written only after a person's answer: {r:?}");
+        }
+    }
+}
+
+/// A file that the run has open outside the automation roots keeps what the script wrote before an answer given in them,
+/// and takes no more writes; one open for reading gives no more of its text. After a person's answer both go on.
+#[test]
+fn files_open_outside_the_roots_are_held_to_them_after_an_answer_in_them() {
+    let dir = vectorcraft_testkit::TempDir::new("script-open-roots");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    for confined in [true, false] {
+        let outside = vectorcraft_testkit::TempDir::new("script-open-outside");
+        std::fs::write(outside.join("in.txt"), "secret").unwrap();
+        let mut s = one_doc();
+        framed(
+            &mut s,
+            "var d = Folder.selectDialog('p').fsName, o = new File(d + '/out.txt'), i = new File(d + '/in.txt');\
+             o.open('w'); o.write('a'); i.open('r'); var c = i.readch(); confirm('Go?');\
+             var w = o.write('b'), e = o.error; vc.log([w, e, c, i.read()]);",
+        );
+        let paths = vec![outside.to_string_lossy().into_owned()];
+        assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths, always: false }));
+        assert!(pump(&mut s).is_none(), "the run waits at its confirm");
+        crate::file_access::confine(roots.as_ref().filter(|_| confined), || assert!(s.script_answer(DialogAnswer::Confirm(true))));
+        let r = pump(&mut s).expect("the run ends").unwrap();
+        let (log, text) = if confined {
+            (json!([[false, "Script file is not open for writing", "s", ""]]), "a")
+        } else {
+            (json!([[true, "", "s", "ecret"]]), "ab")
+        };
+        assert_eq!(r["log"], log, "confined: {confined}");
+        assert_eq!(std::fs::read_to_string(outside.join("out.txt")).unwrap(), text, "confined: {confined}");
+    }
+}
+
+/// Of two objects open on one file outside the automation roots, the one opened last keeps what it wrote there at an
+/// answer given in them: the other, whose write failed then, does not write its older contents over it at the run's end.
+#[test]
+fn a_write_that_fails_at_an_answer_does_not_replace_a_newer_one_later() {
+    let dir = vectorcraft_testkit::TempDir::new("script-two-objects-roots");
+    let outside = vectorcraft_testkit::TempDir::new("script-two-objects-outside");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    let mut s = one_doc();
+    framed(
+        &mut s,
+        "var d = Folder.selectDialog('p').fsName, a = new File(d + '/out.txt'), b = new File(d + '/out.txt');\
+         a.open('w'); b.open('w'); a.write('older'); b.write('newer'); confirm('Go?'); vc.log([a.write('x'), b.write('x')]);",
+    );
+    let paths = vec![outside.to_string_lossy().into_owned()];
+    assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths, always: false }));
+    assert!(pump(&mut s).is_none(), "the run waits at its confirm");
+    crate::script::files::FLUSH_WRITE_FAILS.set(1);
+    crate::file_access::confine(roots.as_ref(), || assert!(s.script_answer(DialogAnswer::Confirm(true))));
+    assert_eq!(crate::script::files::FLUSH_WRITE_FAILS.replace(0), 0, "the first write at the answer fails");
+    let r = pump(&mut s).expect("the run ends").unwrap();
+    assert_eq!(r["log"], json!([[false, false]]), "neither object takes more writes");
+    assert_eq!(std::fs::read_to_string(outside.join("out.txt")).unwrap(), "newer");
+}
+
+/// A file that the run has open inside the write roots and outside the read roots gives no more of the text it had after
+/// an answer given in the roots, and can still be written, and one that a file was copied over gives none of the copy.
+/// What the script wrote to a new file it can still read.
+#[test]
+fn files_open_in_the_write_roots_alone_give_no_text_after_an_answer_in_the_roots() {
+    let read = vectorcraft_testkit::TempDir::new("script-open-read-root");
+    for confined in [true, false] {
+        let write = vectorcraft_testkit::TempDir::new("script-open-write-root");
+        std::fs::write(write.join("old.txt"), "secret").unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&read], &[&write]).unwrap();
+        let mut s = one_doc();
+        framed(
+            &mut s,
+            "var d = Folder.selectDialog('p').fsName, o = new File(d + '/old.txt'), n = new File(d + '/new.txt');\
+             var p = new File(d + '/copy.txt'); p.open('w'); o.copy(d + '/copy.txt');\
+             o.open('e'); var c = o.readch(); n.open('w'); n.write('own'); confirm('Go?');\
+             var t = o.read(), w = o.write('S'); n.seek(0); vc.log([c, t, w, n.read(), p.read()]);",
+        );
+        let paths = vec![write.to_string_lossy().into_owned()];
+        assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths, always: false }));
+        assert!(pump(&mut s).is_none(), "the run waits at its confirm");
+        crate::file_access::confine(roots.as_ref().filter(|_| confined), || assert!(s.script_answer(DialogAnswer::Confirm(true))));
+        let r = pump(&mut s).expect("the run ends").unwrap();
+        let (text, copied, old) = if confined { ("", "", "sScret") } else { ("ecret", "secret", "secretS") };
+        assert_eq!(r["log"], json!([["s", text, true, "own", copied]]), "confined: {confined}");
+        assert_eq!(std::fs::read_to_string(write.join("old.txt")).unwrap(), old, "confined: {confined}");
+    }
+}
+
+/// An event queued in the automation roots, which the run takes later and outside them, holds the run to them as well.
+#[test]
+fn an_event_queued_in_the_automation_roots_confines_the_run() {
+    let dir = vectorcraft_testkit::TempDir::new("script-queued-scope");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    let mut s = one_doc();
+    framed(&mut s, "var t = Folder.temp.fsName + '/t.svg'; confirm('Go?'); vc.run('document.export', {path: t, format: 'svg'});");
+    crate::file_access::confine(roots.as_ref(), || s.script_answer_queued());
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    let r = pump(&mut s).expect("the run ends");
+    assert!(r.is_err(), "the file outside the roots is not written: {r:?}");
 }
 
 #[test]
@@ -445,4 +566,30 @@ fn a_framed_run_waits_at_the_color_picker() {
     assert!(s.script_answer(DialogAnswer::ColorPicker(None)));
     let r = pump(&mut s).unwrap().unwrap();
     assert_eq!(r["log"], json!(["RGBColor,0,0,255", 0]), "{r}");
+}
+
+#[test]
+fn a_script_color_picker_captures_swatches_from_its_working_document() {
+    let mut s = one_doc();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Front document only", "color": "#3366cc"})).unwrap();
+    framed(
+        &mut s,
+        "app.activeDocument = app.documents[1]; \
+         vc.run('swatch.new', {name: 'Script document only', color: '#112233'}); \
+         var color = new RGBColor(); color.red = 255; app.showColorPicker(color);",
+    );
+
+    let picker = s.script_dialog().unwrap();
+    let source = picker.picker_document.expect("the picker carries the working document");
+    assert!(
+        source.swatches.iter().any(|swatch| swatch.name == "Script document only"),
+        "picker swatches: {:?}",
+        source.swatches.iter().map(|swatch| &swatch.name).collect::<Vec<_>>()
+    );
+    assert!(!source.swatches.iter().any(|swatch| swatch.name == "Front document only"));
+    let front = &s.active().unwrap().doc;
+    assert!(front.swatches.iter().any(|swatch| swatch.name == "Front document only"));
+    assert!(s.script_answer(DialogAnswer::ColorPicker(None)));
+    pump(&mut s).unwrap().unwrap();
 }

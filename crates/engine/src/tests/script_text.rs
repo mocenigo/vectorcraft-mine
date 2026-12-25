@@ -319,6 +319,7 @@ fn character_attributes_paint_only_their_own_characters() {
     assert_eq!(b.1, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
     assert_eq!(b.2, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
     assert!(b.3 > 1.0);
+    assert_eq!(runs.iter().filter(|r| r.0 != "b").count(), 2);
     assert!(runs.iter().filter(|r| r.0 != "b").all(|r| r.1 != b.1 && r.2 == Paint::None), "{runs:?}");
     assert!(undo_steps(&s) > before);
 
@@ -326,6 +327,7 @@ fn character_attributes_paint_only_their_own_characters() {
     log(&mut s, "var b = app.activeDocument.textFrames[0].textRange.characters[1]; b.fillColor = b.fillColor; b.strokeWeight = b.strokeWeight;");
     assert_eq!(undo_steps(&s), steps, "setting the paint a range has records no undo step");
     log(&mut s, "app.activeDocument.textFrames[0].textRange.characters[1].strokeColor = new NoColor();");
+    assert_eq!(paints(&s, id).len(), 3);
     assert!(paints(&s, id).iter().all(|r| r.2 == Paint::None), "a NoColor takes the stroke away");
 }
 
@@ -359,6 +361,7 @@ fn an_rgb_paint_on_text_in_a_background_rgb_document_is_kept_as_rgb() {
     assert_eq!(out[0], json!("RGBColor"), "the RGB document keeps the RGB color it is given: {out:?}");
     let rgb = s.documents().iter().find(|d| d.doc.color_mode == vectorcraft_doc::ColorMode::Rgb).expect("the RGB document");
     let NodeKind::Text(t) = &rgb.doc.node(id).expect("the RGB document's text").kind else { panic!("not text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.fill == Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{:?}", t.runs);
 }
 
@@ -523,28 +526,48 @@ fn auto_leading_reads_the_paragraph_of_the_range_inside_one_run() {
     assert_eq!(leadings, vec![("first\n".into(), None), ("second".into(), Some(24.0))]);
 }
 
+// This fixture requires the exact bundled faces and runs on every build that includes them.
+#[cfg(feature = "bundled-fonts")]
 #[test]
 fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
     let (from, to, c) = ("Source Sans 3", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
-    // Both faces ship in assets/fonts: with the bundled fonts the test fails when either one is
-    // missing, and without them it is skipped. A lookup that falls back to another face counts
-    // as missing.
     let regular = |family: &str| db.face(family, "Regular").filter(|f| f.family == family && f.style == "Regular");
-    let faces = regular(from).zip(regular(to));
-    assert!(faces.is_some() || !cfg!(feature = "bundled-fonts"), "{from} Regular or {to} Regular is not available");
-    if !faces.is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c)) {
-        return; // Installed fonts of these names cover other characters.
-    }
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": from})).unwrap();
+    let expected_coverage = regular(from)
+        .zip(regular(to))
+        .is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c) && ['a', 'c'].into_iter().all(|ch| source.covers(ch) && dest.covers(ch)));
+    assert!(expected_coverage, "{from} and {to} Regular must provide the expected glyph coverage");
     let pick = format!("var r = app.activeDocument.textFrames[0].textRange, f = app.textFonts.getByName('{to} Regular');");
-    let e = failure(&mut s, &format!("{pick} r.textFont = f;"));
-    assert!(e.contains("textFont: the font has no glyph for 1 character, which keeps its font"), "{e}");
-    // Characters the font can draw take it without an error.
-    let out = log(&mut s, &format!("{pick} r.characters[0].textFont = f; vc.log(r.characters[0].textFont.family);"));
-    assert_eq!(out, vec![json!(to)]);
+    for (kept, message) in [
+        ("\u{180}", "textFont: the font has no glyph for 1 character, which keeps its font because Missing Glyph Protection is enabled"),
+        ("\u{180}\u{180}", "textFont: the font has no glyph for 2 characters, which keep their font because Missing Glyph Protection is enabled"),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let text = format!("a{kept}c");
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": from})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 1 + kept.len(), "features": ["-liga"]})).unwrap();
+
+        let e = failure(&mut s, &format!("{pick} r.textFont = f;"));
+        assert!(e.contains(message), "{e}");
+        let out = log(&mut s, &format!("{pick} try {{ r.textFont = f; }} catch (e) {{ vc.log(e.message); }}"));
+        assert_eq!(out, vec![json!(message)]);
+
+        let NodeKind::Text(t) = &s.active().unwrap().doc.node(id).unwrap().kind else { panic!("missing text") };
+        let runs: Vec<_> = t.runs.iter().map(|run| (run.text.as_str(), run.style.font_family.as_str())).collect();
+        assert_eq!(runs, [("a", to), (kept, from), ("c", to)]);
+        assert_eq!(t.runs[1].style.features, ["-liga"]);
+
+        // Characters the font can draw take it without an error.
+        let out = log(
+            &mut s,
+            &format!(
+                "{pick} var first = r.characters[0]; first.textFont = app.textFonts.getByName('{from} Regular');\
+                 first.textFont = f; vc.log(first.textFont.family);"
+            ),
+        );
+        assert_eq!(out, vec![json!(to)]);
+    }
 }
 
 #[test]
@@ -637,13 +660,13 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 #[test]
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].lines;");
-    assert!(e.contains("TextFrame.lines is not available yet"), "{e}");
-    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.lines;");
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textSelection;");
+    assert!(e.contains("TextFrame.textSelection is not available yet"), "{e}");
+    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textSelection;");
     assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.lines;");
-    assert!(e.contains("TextRange.lines is not available yet"), "{e}");
-    for member in ["r.lines", "r.start = 1"] {
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");
+    assert!(e.contains("TextRange.kerning is not available yet"), "{e}");
+    for member in ["r.kerning", "r.lines", "r.start = 1"] {
         let source =
             format!("var r = app.activeDocument.textFrames[0].textRange; vc.run('text.setText', {{id: {}, text: 'other'}}); {member};", id.0);
         let e = failure(&mut s, &source);
@@ -655,24 +678,51 @@ fn members_not_built_yet_throw_after_the_stale_check() {
 fn text_fonts_list_and_assign_fonts_by_name() {
     // The last font in the menu that draws "abc", so Missing Glyph Protection keeps no character.
     let db = vectorcraft_text::FontDb::global();
+    // The document has no composite fonts; the database can hold those of other tests.
+    let _fonts = db.lend_document_composite_fonts(&[]);
     let listed: Vec<(String, String)> = db.menu_family_list().iter().flat_map(|f| db.styles(f).into_iter().map(move |st| (f.clone(), st))).collect();
     let covers = |(f, st): &&(String, String)| db.face(f, st).is_some_and(|face| "abc".chars().all(|c| face.covers(c)));
-    let Some((pos, (family, style))) = listed.iter().enumerate().rev().find(|(_, fs)| covers(fs)) else {
-        return; // No installed font draws "abc".
-    };
+    let (position, (family, style)) = listed.iter().enumerate().rev().find(|(_, face)| covers(face)).expect("the bundled fonts draw \"abc\"");
+    // Inserting a newly registered family can shift indices, but it cannot reverse the
+    // relative order of two distinct existing physical families.
+    let earlier = listed[..position].iter().find(|face| face.0 != *family && covers(face));
     let (mut s, id) = doc_with("abc");
+    // The script snapshots the catalog at the start of its run. Other tests can add fonts
+    // between the Rust catalog lookup above and that snapshot, changing numeric indices.
+    let name = json!(format!("{family} {style}"));
+    let earlier_name = json!(earlier.map(|(family, style)| format!("{family} {style}")));
     let out = log(
         &mut s,
         &format!(
             "var f = app.textFonts, m = '';\
              try {{ f.getByName('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
              m = ''; try {{ f.index('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
-             vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f[{pos}];\
+             vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f.getByName({name});\
              vc.log([k.family, k.style]); r.textFont = k; vc.log(r.textFont.family === k.family && r.textFont.style === k.style);\
-             vc.log(f.getByName(k.family + ' ' + k.style).family === k.family); vc.log(f[f.length] === undefined);"
+             vc.log(f.index({name}).family === k.family && f.index({name}).style === k.style);\
+             var earlier = {earlier_name}, preceding = earlier === null ? null : f.getByName(earlier);\
+             var pos = -1, prior = -1; for (var i = f.length - 1; i >= 0; i--) {{ var candidate = f[i];\
+               if (candidate.family === k.family && candidate.style === k.style) pos = i;\
+               if (preceding && candidate.family === preceding.family && candidate.style === preceding.style) prior = i;\
+               if (pos >= 0 && (!preceding || prior >= 0)) break; }}\
+             vc.log(pos >= 0 && f.index(pos).family === k.family && f.index(pos).style === k.style);\
+             vc.log(!preceding || (prior >= 0 && prior < pos)); vc.log(f[f.length] === undefined);"
         ),
     );
-    assert_eq!(out, vec![json!("Not found"), json!("Not found"), json!(true), json!([family, style]), json!(true), json!(true), json!(true)]);
+    assert_eq!(
+        out,
+        vec![
+            json!("Not found"),
+            json!("Not found"),
+            json!(true),
+            json!([family, style]),
+            json!(true),
+            json!(true),
+            json!(true),
+            json!(true),
+            json!(true)
+        ]
+    );
     let set = match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => (t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()),
         _ => panic!("not text"),
@@ -720,6 +770,64 @@ fn remove_all_type_refuses_type_on_a_locked_artboard() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// The `textFrames` of a document, a layer and a group read with a name give what `getByName`
+/// gives, the topmost type object of that name, and a name nothing in them has throws as it does and
+/// is not `in` them.
+#[test]
+fn text_frames_read_with_a_name_give_the_named_type() {
+    let (mut s, id) = doc_with("one");
+    let mut ids = vec![id];
+    for y in [150, 200] {
+        ids.push(NodeId(s.execute("text.create", &json!({"x": 20, "y": y, "text": "more"})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.groupItems[0], m = [];\
+         g.textFrames[0].name = 'Twin'; g.textFrames[1].name = 'Twin'; d.layers[0].textFrames[0].name = '-1';\
+         var all = [d.textFrames, d.layers[0].textFrames, g.textFrames];\
+         vc.log([all[0].length, all[1].length, all[2].length]);\
+         vc.log([all[0]['Twin'] === all[0].getByName('Twin'), all[2]['Twin'] === all[2][0], all[0]['-1'] === all[1]['-1'], all[1]['-1'] === all[1][0]]);\
+         vc.log(['Twin' in all[0], 'Twin' in all[1], 'Twin' in all[2], '-1' in all[1], '-1' in all[2], all[2]['-1'] === undefined]);\
+         try { all[1]['Twin']; } catch (e) { m.push(e.message); }\
+         try { all[0]['']; } catch (e) { m.push(e.message); }\
+         try { all[0]['no such'] = 1; } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!([3, 1, 2]),
+            json!([true, true, true, true]),
+            json!([true, false, true, true, false, true]),
+            json!(["Not found", "Not found", "Not found"])
+        ]
+    );
+}
+
+/// `app.textFonts` read with a name gives the font `getByName` gives, and a name no font has throws
+/// as it does and is not `in` the collection.
+#[test]
+fn text_fonts_read_with_a_name_give_the_named_font() {
+    let loaded = vectorcraft_text::FontDb::global().loaded_faces();
+    let face = loaded.into_iter().find(|f| f.family == "Source Sans 3").expect("Source Sans 3 is bundled");
+    let ps = face.postscript_name();
+    let (mut s, _) = doc_with("abc");
+    let out = log(
+        &mut s,
+        &format!(
+            "var f = app.textFonts, k = f['{ps}'], m = []; vc.log([k.family, k.style, k.name]);\
+             vc.log(['{ps}' in f, 'No Such Font Anywhere' in f, f['-1'] === undefined, f[f.length] === undefined]);\
+             try {{ f['No Such Font Anywhere']; }} catch (e) {{ m.push(e.message); }}\
+             try {{ f['No Such Font Anywhere'] = 1; }} catch (e) {{ m.push(e.message); }}\
+             vc.log(m);"
+        ),
+    );
+    assert_eq!(out, [json!([face.family, face.style, ps]), json!([true, false, true, true]), json!(["Not found", "Not found"])]);
+}
+
 #[test]
 fn collections_of_text_add_words_characters_and_paragraphs() {
     let cases = [
@@ -737,6 +845,9 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         ("t.paragraphs.add('end')", "one\ntwo", "one\ntwo\nend", "end"),
         ("t.paragraphs[0].paragraphs.add('mid')", "one\ntwo", "one\nmid\ntwo", "mid"),
         ("t.paragraphs.addBefore('top')", "one", "top\none", "top"),
+        // The break after "one" ends the paragraph added there, and an empty paragraph stays.
+        ("t.paragraphs.add('mid', t.words[0])", "one\ntwo", "one\nmid\ntwo", "mid"),
+        ("t.paragraphs[1].paragraphs.addBefore('mid')", "one\n\ntwo", "one\nmid\n\ntwo", "mid"),
     ];
     for (call, text, after, added) in cases {
         let (mut s, id) = doc_with(text);
@@ -843,9 +954,8 @@ fn text_added_after_half_a_character_goes_after_it() {
 
 #[test]
 fn text_fonts_find_a_bundled_face_by_its_postscript_name() {
-    let Some(face) = vectorcraft_text::FontDb::global().loaded_faces().into_iter().find(|f| f.family == "Source Sans 3") else {
-        return; // Built without the bundled fonts.
-    };
+    let loaded = vectorcraft_text::FontDb::global().loaded_faces();
+    let face = loaded.into_iter().find(|f| f.family == "Source Sans 3").expect("Source Sans 3 is bundled");
     let ps = face.postscript_name();
     let (mut s, _) = doc_with("abc");
     let out = log(&mut s, &format!("var f = app.textFonts.getByName('{ps}'); vc.log([f.family, f.style, f.name]);"));

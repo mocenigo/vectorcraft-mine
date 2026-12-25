@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
 use super::edit::{roots_of, selected_roots};
-use super::pathops::{Style, pf_leaves, shape_node, style_of};
+use super::pathops::{Style, pf_leaves, shape_node, style_of, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a stroke outline was too complex to trim}",
             has_compound_shape,
             expand
         ),
@@ -90,12 +90,14 @@ fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
     Ok(roots_of(&st.doc, shapes))
 }
 
-/// The members of compound shapes that the selected objects are or are in.
+/// The members of compound shapes that the selected objects are or are in, in selection order and
+/// each once. The panels read it on every redraw.
 fn selected_members(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut members: Vec<NodeId> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in &st.selection.objects {
-        if let Some((_, member)) = holder(&st.doc, *id).filter(|(_, m)| !members.contains(m)) {
+        if let Some((_, member)) = holder(&st.doc, *id).filter(|(_, m)| seen.insert(*m)) {
             members.push(member);
         }
     }
@@ -166,6 +168,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        super::intertwine::check_joining(d, &roots, C)?;
         let gid = d.alloc_id();
         let id = d.wrap(&roots, |children| {
             let children = children
@@ -240,8 +243,8 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
         return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
-            children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
+            super::pathops::members(n).iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
         _ => {
@@ -300,7 +303,12 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-fn expand(s: &mut Session, _: &Value) -> Result<Value> {
+fn expand(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "object.compoundShape.expand", expand_shapes)
+}
+
+/// Replace selected compound shapes with the filled area their members draw.
+fn expand_shapes(s: &mut Session) -> Result<Value> {
     const LABEL: &str = "Expand Compound Shape";
     let shapes = selected_shapes(s)?;
     if shapes.is_empty() {
@@ -311,7 +319,9 @@ fn expand(s: &mut Session, _: &Value) -> Result<Value> {
         for id in &shapes {
             let shape = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
             let hook = |c: &Node| effects::outline_object(Some(d), c);
-            let area = effects::compound_shape_area(Some(d), &shape, Some(&hook))
+            // In a clipping path, placed documents take part as their frames, by which it clips.
+            let framed = if d.stored_in_clipping_path(*id) { shape.with_placed_frames(Some(&effects::clipping_text_outline)) } else { None };
+            let area = effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook))
                 .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
             if area.is_empty() {
                 return Err(EngineError::Other(format!("{LABEL} produced an empty result")));

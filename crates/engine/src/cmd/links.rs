@@ -22,6 +22,7 @@
 //! work alike, and they are listed. Embed (Break Link) turns one into an editable copy of its art.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +31,9 @@ use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
-use vectorcraft_doc::links::{Align, Preserve, hash_bytes, path_separators};
+use vectorcraft_doc::color_mask::ColorMask;
+use vectorcraft_doc::links::{Align, LinkGiven, Preserve, ShownFile, hash_bytes, path_separators};
+use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{
     Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
@@ -89,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Image",
             [],
             None,
-            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview]}",
+            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. Color Settings' policies apply to the pixels, as file.place applies them to an embedded image. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             replace_embedded
         ),
@@ -116,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. One undo step → {embedded: [ids], missing: [ids]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             embed
         ),
@@ -178,6 +181,9 @@ struct Group {
     /// The stored objects showing it: in the layers, in opacity-mask art and in the art of symbols,
     /// graph designs and patterns ([`Document::visit_stored`]), each once.
     ids: Vec<NodeId>,
+    /// The copies of those objects in the art of symbol variants ([`Document::is_variant_art`]),
+    /// which that art draws and no command lists or changes.
+    copies: Vec<NodeId>,
     /// Placed documents: what they show.
     document: Option<Shown>,
     /// An image placed from a DCS file: the plate files of their own its plates were read from.
@@ -187,6 +193,13 @@ struct Group {
     other_relatives: Vec<String>,
     /// `other_relatives` as a set, looked up for every object added to the group.
     relatives_seen: std::collections::HashSet<String>,
+}
+
+impl Group {
+    /// The objects showing the file, their copies in the art of symbol variants after them.
+    fn drawn_ids(&self) -> impl Iterator<Item = NodeId> {
+        self.ids.iter().chain(&self.copies).copied()
+    }
 }
 
 /// What a placed document shows: whether the art's bounds (not the artboard or page) are shown,
@@ -200,6 +213,13 @@ fn linked(n: &Node) -> Option<(&LinkInfo, &str, Option<Shown>)> {
         NodeKind::PlacedDocument(p) => Some((&p.link, &p.key, Some((p.bounding, p.page_box)))),
         _ => None,
     }
+}
+
+/// Whether `node`, or anything it holds, its mask art included, links to a file.
+pub(crate) fn holds_link(node: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| found |= linked(n).is_some());
+    found
 }
 
 /// Every linked file of `d` with the ids of the objects showing it, wherever they are stored (for
@@ -245,15 +265,20 @@ pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
 /// The linked images and placed documents of `d` by file and content, wherever they are stored
 /// (only `ids` when given), in [`Document::visit_stored`] order. An object whose id an object
 /// visited before it has (art being edited on a layer and its definition) counts once, by its
-/// first place; without `ids` its content is still grouped.
+/// first place; without `ids` its content is still grouped. The objects of a symbol variant's art are
+/// the group's `copies`.
 fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
+    groups_where(d, ids, |_, _, _| true)
+}
+
+fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Option<&vectorcraft_doc::OpacityMask>, bool) -> bool) -> Vec<Group> {
     let view = with_brush_art(d);
     let d = &*view;
     let mut out: Vec<Group> = vec![];
     let mut index: BTreeMap<(String, String, bool), usize> = BTreeMap::new();
     // Looked up for every linked node: a set, not the list (which may repeat an id many times).
     let wanted: Option<std::collections::HashSet<NodeId>> = ids.map(|ids| ids.iter().copied().collect());
-    let mut add = |link: &LinkInfo, key: &str, document: Option<Shown>, id: Option<NodeId>| {
+    let mut add = |link: &LinkInfo, key: &str, document: Option<Shown>, id: Option<NodeId>, copy: bool| {
         let i = *index.entry((link.path.clone(), key.to_string(), document.is_some())).or_insert_with(|| {
             let plate_files = match document {
                 None => d.images.get(key).map(ImageBlob::plate_files).unwrap_or_default(),
@@ -263,6 +288,7 @@ fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
                 link: link.clone(),
                 key: key.to_string(),
                 ids: vec![],
+                copies: vec![],
                 document,
                 plate_files,
                 other_relatives: vec![],
@@ -279,18 +305,22 @@ fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
             g.other_relatives.push(r.clone());
         }
         if let Some(id) = id {
-            g.ids.push(id);
+            if copy { g.copies.push(id) } else { g.ids.push(id) }
         }
     };
     let mut seen = std::collections::HashSet::new();
-    d.visit_stored(|n, _| {
+    d.visit_stored_where(include, |n, place| {
         let Some((l, key, document)) = linked(n) else { return };
+        let copy = d.is_variant_art(place.root);
+        if copy && ids.is_some() {
+            return;
+        }
         // Id 0 names no object.
         let first = n.id.0 != 0 && seen.insert(n.id);
         if first && wanted.as_ref().is_none_or(|ids| ids.contains(&n.id)) {
-            add(l, key, document, Some(n.id));
+            add(l, key, document, Some(n.id), copy);
         } else if ids.is_none() {
-            add(l, key, document, None);
+            add(l, key, document, None, copy);
         }
     });
     out
@@ -414,16 +444,24 @@ struct Found {
 /// The files a document's links are looked for from: `doc`, whose folder a link's path is followed
 /// from and its file is looked for by name in, and `relative`, the file its links' stored relative
 /// paths name places from (the file the document was read from).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct LinkBase<'a> {
     pub doc: Option<&'a str>,
     pub relative: Option<&'a str>,
+    pub(crate) alternate: Option<AlternatePaths<'a>>,
+}
+
+/// Verified copies of the enclosing placement, produced only as the search needs them.
+#[derive(Clone, Copy)]
+pub(crate) struct AlternatePaths<'a> {
+    pub(crate) get: &'a dyn Fn(usize) -> Option<String>,
+    pub(crate) limited: &'a Cell<bool>,
 }
 
 impl<'a> LinkBase<'a> {
     /// Both the file at `path`.
     pub fn file(path: Option<&'a str>) -> Self {
-        Self { doc: path, relative: path }
+        Self { doc: path, relative: path, alternate: None }
     }
 
     /// The open document `st`'s. One with no file of its own looks beside the file it was read from.
@@ -434,7 +472,7 @@ impl<'a> LinkBase<'a> {
     /// An open document's, by its own file `path` and the file it was read from, `from`
     /// ([`crate::DocState::links_from`]), as [`Self::of`] gives them.
     pub(crate) fn of_files(path: Option<&'a str>, from: Option<&'a str>) -> Self {
-        Self { doc: path.or(from), relative: from.or(path) }
+        Self { doc: path.or(from), relative: from.or(path), alternate: None }
     }
 }
 
@@ -542,17 +580,39 @@ fn found_at(path: String) -> Option<Found> {
 /// folders of its path ([`path_tails`]) in the document's folder. Only paths
 /// [`fileio::document_path`] follows from the document's own file are looked at.
 fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
-    let mut f = places(link, base).find_map(found_at)?;
-    f.relative = base.relative.map(|from| {
-        let from = absolute_path(from);
-        Path::new(&from).parent().and_then(|dir| relative_path(Path::new(&f.path), dir))
-    });
+    let mut f = places(link, base).inspect(|path| watch_output_file(path)).find_map(found_at)?;
+    f.relative = base.relative.map(|from| relative_to_document(&f.path, from));
     Some(f)
+}
+
+fn relative_to_document(path: &str, from: &str) -> Option<String> {
+    let from = absolute_path(from);
+    Path::new(&from).parent().and_then(|dir| relative_path(Path::new(path), dir))
 }
 
 /// The places [`locate`] looks for the file of `link` at, in its order, whether or not a file is
 /// there.
-fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+pub(super) fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+    OutputSearch::All.places(link, base)
+}
+
+/// Search a placed document's own paths before spending its shared budget verifying outer copies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputSearch {
+    All,
+    Primary,
+    Copies,
+}
+
+impl OutputSearch {
+    pub(super) fn places<'a>(self, link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+        let own = (self != Self::Copies).then(|| primary_places(link, base)).into_iter().flatten();
+        let copies = (self != Self::Primary).then(|| copy_places(link, base)).into_iter().flatten();
+        own.chain(copies)
+    }
+}
+
+fn primary_places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
     let (relative, other) = (link.relative.as_deref(), base.doc != base.relative);
     let stored = [
         (Some(link.path.as_str()), base.doc),
@@ -565,6 +625,17 @@ fn places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = St
     // an absolute path): the last folders of the stored path, from the document's folder.
     let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
     stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails)
+}
+
+fn copy_places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+    (0..).map_while(move |index| base.alternate.and_then(|alternate| (alternate.get)(index))).flat_map(move |file| {
+        [link.relative.as_deref(), Some(link.name())]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .chain(path_tails(link))
+            .filter_map(move |path| follow_from(&path, Some(&file), base.doc, fileio::document_path))
+    })
 }
 
 /// The most folders of a link's stored path that [`path_tails`] keeps with its file name.
@@ -712,7 +783,7 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
     let Some(mut f) = locate(&g.link, base) else { return (Status::Missing, None) };
     let l = &g.link;
     if !g.plate_files.is_empty()
-        && (scanned.is_some_and(|ids| g.ids.iter().any(|id| ids.contains(id)))
+        && (scanned.is_some_and(|ids| g.drawn_ids().any(|id| ids.contains(&id)))
             || compare_plate_files(&g.plate_files, &f.path, scanned.is_none()) == PlateComparison::Changed)
     {
         return (Status::Modified, Some(f));
@@ -769,20 +840,24 @@ fn keep_eps_preview(low_res_proxy_eps: bool, g: &Group, d: &Document) -> bool {
 /// header puts its PostScript further on; a DCS file read in full stays in `f`. A file that can't
 /// be read is not one.
 fn is_dcs_file(f: &mut Found) -> bool {
+    probe_dcs_file(f).unwrap_or(false)
+}
+
+fn probe_dcs_file(f: &mut Found) -> Option<bool> {
     use super::place::dcs;
     if let Some(b) = &f.bytes {
-        return dcs::is_dcs(b);
+        return Some(dcs::is_dcs(b));
     }
-    let Ok(head) = fileio::read_file_head(&f.path, dcs::HEAD_BYTES) else { return false };
+    let head = fileio::read_file_head(&f.path, dcs::HEAD_BYTES).ok()?;
     if let Some(is) = dcs::head_is_dcs(&head, f.size) {
-        return is;
+        return Some(is);
     }
-    let Ok(b) = f.read() else { return false };
+    let b = f.read().ok()?;
     let is = dcs::is_dcs(&b);
     if is {
         f.bytes = Some(b);
     }
-    is
+    Some(is)
 }
 
 /// Does group `g` of `d` show something other than its file: an image its preview, a placed
@@ -835,54 +910,806 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
 
 /// `d` for output: linked raster images that still show only their saved preview read their files
 /// again (Preferences › Use Low Resolution Proxy for Linked EPS keeps the preview on screen only).
-pub(crate) fn full_linked_images<'a>(d: &'a Document, base: LinkBase) -> (Cow<'a, Document>, Vec<String>) {
-    let mut keys = BTreeSet::new();
-    // The art of the stored brushes draws its images too.
-    with_brush_art(d).visit_images(|_, im| {
-        if im.link.is_some() && d.images.get(&im.key).is_some_and(ImageBlob::is_proxy) {
-            keys.insert(im.key.clone());
+/// If `sources` includes art left out of `d`, its links can supply the original pixels for a key
+/// whose included links could not be read.
+pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase) -> (Cow<'a, Document>, Vec<String>) {
+    output_linked_images(d, sources, base, OutputArt::All)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OutputArt<'a> {
+    All,
+    /// [`Self::All`], with the template sublayers that drawing leaves out of a placed file's art.
+    Editable,
+    AllWithReadableLinks(&'a SvgLinkChecks),
+    Visible,
+}
+
+impl OutputArt<'_> {
+    pub(super) fn includes_all(self) -> bool {
+        !matches!(self, Self::Visible)
+    }
+
+    pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
+        self.includes_all() || (mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template())
+    }
+}
+
+/// Candidate files consulted during output preparation, including missing files and plate sidecars.
+#[derive(Clone, Default)]
+pub(super) struct OutputFiles {
+    stamps: BTreeMap<String, Option<OutputFileStamp>>,
+    hashes: BTreeMap<String, OutputFingerprint>,
+}
+
+#[derive(Clone)]
+enum OutputFingerprint {
+    Read(u64, String),
+    Unreadable { max_size: u64 },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, PartialEq, Eq)]
+struct OutputFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn output_file_stamp(path: &str) -> Option<OutputFileStamp> {
+    let m = fileio::file_metadata(path).filter(std::fs::Metadata::is_file)?;
+    Some(OutputFileStamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+        created: m.created().ok(),
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        },
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+type OutputFileStamp = ();
+
+#[cfg(target_arch = "wasm32")]
+fn output_file_stamp(_: &str) -> Option<OutputFileStamp> {
+    None
+}
+
+thread_local! {
+    static OUTPUT_FILES: std::cell::RefCell<Option<OutputFiles>> = const { std::cell::RefCell::new(None) };
+}
+
+impl OutputFiles {
+    pub(super) fn capture<T>(prepare: impl FnOnce() -> T) -> (T, Self) {
+        struct Restore(Option<OutputFiles>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OUTPUT_FILES.replace(self.0.take());
+            }
+        }
+
+        let _restore = Restore(OUTPUT_FILES.replace(Some(Self::default())));
+        let art = prepare();
+        (art, OUTPUT_FILES.take().unwrap_or_default())
+    }
+
+    pub(super) fn include(&mut self, other: Self) {
+        for (path, stamp) in other.stamps {
+            self.stamps.entry(path).or_insert(stamp);
+        }
+        for (path, hash) in other.hashes {
+            self.hashes.entry(path).or_insert(hash);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.stamps.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn assume_current_stamps(&mut self) {
+        for (path, stamp) in &mut self.stamps {
+            *stamp = output_file_stamp(path);
+        }
+    }
+
+    pub(super) fn changed(&self, verify_contents: bool) -> bool {
+        self.stamps.iter().any(|(path, before)| output_file_stamp(path) != *before)
+            || (verify_contents
+                && self.hashes.iter().any(|(path, before)| match before {
+                    OutputFingerprint::Read(size, hash) => fileio::hash_file(path, *size).as_ref() != Some(hash),
+                    OutputFingerprint::Unreadable { max_size } => {
+                        fileio::file_stamp(path).is_some_and(|(size, _)| size <= *max_size && fileio::hash_file(path, size).is_some())
+                    }
+                }))
+    }
+}
+
+/// Record the state before trying the file, so a change during preparation invalidates the result.
+pub(super) fn watch_output_file(path: &str) {
+    OUTPUT_FILES.with_borrow_mut(|files| {
+        if let Some(files) = files
+            && !files.stamps.contains_key(path)
+        {
+            files.stamps.insert(path.to_owned(), output_file_stamp(path));
         }
     });
-    if keys.is_empty() {
+}
+
+/// Save the fingerprint from an output read for the forced preview check.
+pub(super) fn watch_output_hash(path: &str, size: u64, hash: impl FnOnce() -> String) {
+    OUTPUT_FILES.with_borrow_mut(|files| {
+        if let Some(files) = files {
+            files.hashes.entry(path.to_owned()).or_insert_with(|| OutputFingerprint::Read(size, hash()));
+        }
+    });
+}
+
+/// Remember an unreadable candidate with a known stamp so a later content check can retry it.
+pub(super) fn watch_output_read_failure(path: &str, max_size: u64) {
+    OUTPUT_FILES.with_borrow_mut(|files| {
+        if let Some(files) = files
+            && files.stamps.get(path).is_some_and(Option::is_some)
+        {
+            files.hashes.entry(path.to_owned()).or_insert(OutputFingerprint::Unreadable { max_size });
+        }
+    });
+}
+
+/// Supply output pixels for the document being exported.
+pub(super) fn output_linked_images<'a>(d: &'a Document, sources: &Document, base: LinkBase, art: OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    output_linked_images_with_cache(d, sources, base, false, art, OutputSearch::All, &mut OutputImageCache::for_art(art))
+}
+
+/// For a recovered placed document, verify the primary link against the stored image as well as
+/// any alternates.
+pub(super) fn output_linked_images_with_cache<'a>(
+    d: &'a Document,
+    sources: &Document,
+    base: LinkBase,
+    verify_primary: bool,
+    art: OutputArt<'_>,
+    search: OutputSearch,
+    decoded: &mut OutputImageCache,
+) -> (Cow<'a, Document>, Vec<String>) {
+    let mut keys = BTreeSet::new();
+    let mut svg_candidates = SvgHrefCandidates::new();
+    let mut svg_plates = BTreeMap::new();
+    let svg_checks = match art {
+        OutputArt::AllWithReadableLinks(checks) if search != OutputSearch::Primary => Some(checks),
+        _ => None,
+    };
+    decoded.key_hashes.clear();
+    // The art of the stored brushes draws its images too.
+    with_brush_art(d).visit_stored_where(
+        |n, mask, symbol_root| art.includes(n, mask, symbol_root),
+        |n, _| {
+            let NodeKind::Image(im) = &n.kind else { return };
+            let Some(blob) = d.image_blob(im).filter(|_| im.link.is_some()) else { return };
+            if blob.is_proxy() {
+                keys.insert(im.key.clone());
+                let hash = im.link.as_ref().and_then(|link| link.hash.clone());
+                let recorded = decoded.key_hashes.entry(im.key.clone()).or_insert_with(|| hash.clone());
+                if *recorded != hash {
+                    *recorded = None;
+                }
+            }
+            if svg_checks.is_some() && d.shown_image(n, im).link.is_some() {
+                let plates = svg_plates.entry(im.key.clone()).or_insert_with(|| Arc::new(blob.plate_files()));
+                if blob.is_proxy() || !plates.is_empty() {
+                    svg_candidates.insert(n.id, (im.key.clone(), plates.clone()));
+                }
+            }
+        },
+    );
+    if keys.is_empty() && svg_candidates.is_empty() {
         return (Cow::Borrowed(d), vec![]);
     }
-    let mut out = d.clone();
-    let mut previews = BTreeSet::new();
-    let all = groups(d, None);
-    for key in keys {
-        let Some(g) = all.iter().find(|g| g.document.is_none() && g.key == key) else { continue };
-        let Some(mut f) = locate(&g.link, base) else {
-            previews.insert(key);
-            continue;
-        };
-        let Some(bytes) = f.read().ok() else {
-            previews.insert(key);
-            continue;
-        };
-        let Ok(mut img) = super::place::dcs::raster(&bytes, Some(&f.path)) else {
-            previews.insert(key);
-            continue;
-        };
-        let Ok(blob) = apply_plate_names(img.blob, &g.link) else {
-            previews.insert(key);
-            continue;
-        };
-        img.blob = blob;
-        let preview = d.images.get(&key).map(|b| b.bytes.clone());
-        // A file read as it is keeps its own type; one turned upright by its orientation is the PNG, or CMYK TIFF, it became.
-        let mime = match fileio::format_for_name(g.link.name()) {
-            Some(f) if img.blob.bytes.as_slice() == bytes.as_slice() => f.mime.to_string(),
-            _ => img.blob.mime.clone(),
-        };
-        out.images.insert(key, ImageBlob { mime, bytes: img.blob.bytes, proxy: preview, file_font: Default::default() });
+    let mut recovered = BTreeMap::new();
+    let mut tried = BTreeMap::<_, BTreeSet<_>>::new();
+    for (source, outside) in [(d, false), (sources, true)] {
+        if keys.is_empty() || (outside && std::ptr::eq(d, sources)) {
+            break;
+        }
+        for g in groups_where(source, None, |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root)) {
+            if g.document.is_some() || !keys.contains(&g.key) {
+                continue;
+            }
+            let links = tried.entry(g.key.clone()).or_default();
+            let preview = d.images.get(&g.key).map(|b| &b.bytes);
+            let relatives = std::iter::once(g.link.relative.clone()).chain(g.other_relatives.into_iter().map(Some));
+            let mut seen = BTreeSet::new();
+            let image = relatives
+                .filter_map(|relative| {
+                    let check = if outside || !links.is_empty() {
+                        OutputImageCheck::Alternate
+                    } else if verify_primary {
+                        OutputImageCheck::VerifyOriginal
+                    } else {
+                        OutputImageCheck::Original
+                    };
+                    links.insert((g.link.path.clone(), relative.clone())).then(|| (LinkInfo { relative, ..g.link.clone() }, check))
+                })
+                .find_map(|(link, check)| output_image(&g.key, &link, (base, search), preview, check, (&mut seen, decoded)));
+            if let Some(image) = image {
+                keys.remove(&g.key);
+                recovered.insert(g.key, image);
+            }
+        }
     }
+    // The images are chosen: from here on, each link's own file is checked against its own hash, also
+    // one that was turned down because the links of its key record different files.
+    let hashes = std::mem::take(&mut decoded.key_hashes);
+    decoded.svg_plate_checks.retain(|(key, _), verified| *verified || hashes.get(key) != Some(&None));
+    let mut out = Cow::Borrowed(d);
     let mut warnings = vec![];
-    match previews.len() {
-        0 => {}
-        1 => warnings.push("1 linked image output as its preview: its file can't be found or read (relink or update it)".to_string()),
-        n => warnings.push(format!("{n} linked images output as their previews: their files can't be found or read (relink or update them)")),
+    if !recovered.is_empty() || !svg_candidates.is_empty() {
+        let doc = out.to_mut();
+        editing_brush_art(doc, |doc| {
+            // SVG hrefs for the exported document can follow a readable source independently
+            // of the verified pixels used for output.
+            use_raster_sources(doc, &recovered, base, (&svg_candidates, svg_checks), verify_primary, decoded);
+            let update_masks = !recovered.is_empty();
+            for (key, recovered) in recovered {
+                if recovered.unread {
+                    super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());
+                }
+                doc.images.insert(key, recovered.image.blob);
+            }
+            if update_masks {
+                super::refresh_color_masks(None, doc);
+            }
+        });
     }
-    (Cow::Owned(out), warnings)
+    if search != OutputSearch::Primary && !keys.is_empty() {
+        let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
+        if limited {
+            out.to_mut().mark_image_preview_read_limit(&keys);
+        }
+        if art.includes_all() && svg_checks.is_none() {
+            if limited {
+                warn_image_preview_limit(keys.len(), &mut warnings);
+            } else {
+                warn_image_previews(keys.len(), &mut warnings);
+            }
+        }
+    }
+    (out, warnings)
+}
+
+pub(super) fn warn_image_previews(count: usize, warnings: &mut Vec<String>) {
+    match count {
+        0 => {}
+        1 => {
+            warnings.push("1 linked image output as its preview: its source is missing, unreadable, or has changed (relink or update it)".to_string())
+        }
+        n => warnings.push(format!(
+            "{n} linked images output as their previews: their sources are missing, unreadable, or have changed (relink or update them)"
+        )),
+    }
+}
+
+pub(super) fn warn_image_preview_limit(count: usize, warnings: &mut Vec<String>) {
+    match count {
+        0 => {}
+        1 => warnings.push("1 linked image output as its preview: the source search reached its read limit".into()),
+        n => warnings.push(format!("{n} linked images output as their previews: the source search reached its read limit")),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputImageCheck {
+    Original,
+    VerifyOriginal,
+    Alternate,
+}
+
+struct RecoveredImage {
+    image: RasterImage,
+    link: LinkInfo,
+    unread: bool,
+}
+
+#[derive(Default)]
+struct SvgLinkWarnings {
+    unverified: BTreeSet<String>,
+    unavailable: BTreeSet<String>,
+}
+
+impl SvgLinkWarnings {
+    fn warn(self, warnings: &mut Vec<String>) {
+        match self.unverified.len() {
+            0 => {}
+            1 => warnings.push("SVG export found a changed or unverifiable linked image source (relink or update it)".into()),
+            n => warnings.push(format!("SVG export found {n} changed or unverifiable linked image sources (relink or update them)")),
+        }
+        match self.unavailable.len() {
+            0 => {}
+            1 => warnings.push("SVG export found a linked image source that is missing or unreadable".into()),
+            n => warnings.push(format!("SVG export found {n} linked image sources that are missing or unreadable")),
+        }
+    }
+}
+
+enum SvgLinkCheck {
+    Unavailable,
+    Unverified,
+    Plates(Arc<Vec<PlateFile>>),
+}
+
+type SvgSourceIdentity = (String, Option<String>, BTreeMap<String, String>);
+
+fn svg_source_identity(href: &str, link: &LinkInfo) -> SvgSourceIdentity {
+    (href.to_owned(), link.hash.clone(), link.plate_names.clone())
+}
+
+struct SvgImageChecks {
+    // Keep the allocation alive while its address identifies the image.
+    _bytes: Arc<Vec<u8>>,
+    links: BTreeMap<SvgSourceIdentity, SvgLinkCheck>,
+}
+
+/// Source checks belong to the external image references the writer actually emits.
+#[derive(Default)]
+pub(super) struct SvgLinkChecks {
+    // Placed art prefixes its resource keys but shares the underlying image bytes.
+    pending: RefCell<BTreeMap<*const Vec<u8>, SvgImageChecks>>,
+    warnings: RefCell<SvgLinkWarnings>,
+}
+
+impl SvgLinkChecks {
+    fn record(&self, bytes: &Arc<Vec<u8>>, link: &LinkInfo, check: SvgLinkCheck) {
+        let mut pending = self.pending.borrow_mut();
+        let checks = pending.entry(Arc::as_ptr(bytes)).or_insert_with(|| SvgImageChecks { _bytes: bytes.clone(), links: BTreeMap::new() });
+        checks.links.entry(svg_source_identity(&link.path, link)).or_insert(check);
+    }
+
+    pub(super) fn href_written(&self, blob: &ImageBlob, link: &LinkInfo) {
+        let href = &link.path;
+        let identity = svg_source_identity(href, link);
+        let mut pending = self.pending.borrow_mut();
+        let Some(check) = pending.get_mut(&Arc::as_ptr(&blob.bytes)).and_then(|checks| checks.links.remove(&identity)) else {
+            return;
+        };
+        let mut warnings = self.warnings.borrow_mut();
+        match check {
+            SvgLinkCheck::Unavailable => {
+                warnings.unavailable.insert(href.to_owned());
+            }
+            SvgLinkCheck::Plates(plates) if saved_svg_plates_match(&plates, href) => {}
+            SvgLinkCheck::Plates(_) | SvgLinkCheck::Unverified => {
+                warnings.unverified.insert(href.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn warn(self, warnings: &mut Vec<String>) {
+        self.warnings.into_inner().warn(warnings);
+    }
+}
+
+/// Each candidate names the stored blob and, for a full DCS image, its saved sidecars.
+type SvgHrefCandidates = BTreeMap<NodeId, (String, Arc<Vec<PlateFile>>)>;
+
+fn use_raster_sources(
+    d: &mut Document,
+    sources: &BTreeMap<String, RecoveredImage>,
+    base: LinkBase<'_>,
+    (svg_candidates, svg_checks): (&SvgHrefCandidates, Option<&SvgLinkChecks>),
+    verify_primary: bool,
+    decoded: &mut OutputImageCache,
+) {
+    let pick = |n: &Node| {
+        matches!(&n.kind, NodeKind::Image(im) if im.link.is_some()
+            && (sources.contains_key(&im.key) || svg_candidates.contains_key(&n.id)))
+    };
+    let previews: BTreeMap<_, _> = sources
+        .keys()
+        .chain(svg_candidates.values().map(|(key, _)| key))
+        .filter_map(|key| d.images.get(key).map(|blob| (key.as_str(), blob.bytes.clone())))
+        .collect();
+    let mut readable = BTreeMap::new();
+    let mut hrefs = BTreeMap::new();
+    let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
+        let mut out = n.clone();
+        let NodeKind::Image(im) = &mut out.kind else { return (out, ClipTo::Keep) };
+        let Some(link) = im.link.as_mut() else { return (out, ClipTo::Keep) };
+        let source = sources.get(&im.key);
+        let preview = previews.get(im.key.as_str());
+        // Inside a placement, give any verified recovery priority over an unverified href.
+        let svg_plates = svg_candidates.get(&n.id).map(|(_, plates)| plates);
+        let resolve = svg_plates.is_some() && (!verify_primary || source.is_none());
+        let (keeps_href, check) = if let Some(plates) = svg_plates.filter(|_| resolve) {
+            let found = hrefs.entry((link.path.clone(), link.relative.clone())).or_insert_with(|| readable_svg_href(link, base, decoded)).as_ref();
+            let proxy_plates_verified = !plates.is_empty() || found.is_none_or(|(path, _)| decoded.verify_svg_plates(&im.key, link, path, preview));
+            resolve_svg_href(link, source, found, proxy_plates_verified, plates)
+        } else {
+            (false, None)
+        };
+        let record = |link: &LinkInfo| {
+            let bytes = im.pixels.as_ref().map(|blob| &blob.bytes).or_else(|| source.map(|r| &r.image.blob.bytes)).or(preview);
+            if let (Some(checks), Some(check), Some(bytes)) = (svg_checks, check, bytes) {
+                checks.record(bytes, link, check);
+            }
+        };
+        let Some(source) = source else {
+            record(link);
+            return (out, ClipTo::Keep);
+        };
+        let different_path = link.path != source.link.path || link.relative != source.link.relative;
+        let own_source = (!keeps_href && !resolve && different_path)
+            .then(|| {
+                let identity = (im.key.clone(), link.path.clone(), link.relative.clone(), link.hash.clone(), link.plate_names.clone());
+                readable
+                    .entry(identity)
+                    .or_insert_with(|| {
+                        output_image(
+                            &im.key,
+                            link,
+                            (base, OutputSearch::Primary),
+                            preview,
+                            OutputImageCheck::VerifyOriginal,
+                            (&mut BTreeSet::new(), decoded),
+                        )
+                        .map(|original| original.link)
+                    })
+                    .as_ref()
+            })
+            .flatten();
+        if let Some(own) = own_source {
+            link.path.clone_from(&own.path);
+            link.relative.clone_from(&own.relative);
+        } else if !keeps_href && (source.unread || different_path) {
+            link.path.clone_from(&source.link.path);
+            link.relative.clone_from(&source.link.relative);
+            // SVG changes the href while the writer still needs the saved verification identity.
+            if !resolve {
+                link.hash.clone_from(&source.link.hash);
+                link.size = source.link.size;
+                link.modified = source.link.modified;
+            }
+        }
+        record(link);
+        if !source.unread {
+            return (out, ClipTo::Keep);
+        }
+        let img = &source.image;
+        if n.is_distorted_image() {
+            let link = im.link.clone();
+            let clip = refill_distorted(&mut out, None, link.as_ref(), img, held);
+            return (out, clip);
+        }
+        let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width) / f64::from(img.width), f64::from(im.height) / f64::from(img.height));
+        let clip = clip_to(im.xf, None, None, img, xf, held);
+        (im.width, im.height, im.xf) = (img.width, img.height, xf);
+        (out, clip)
+    };
+    Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
+}
+
+/// Verify full DCS images directly against the plate identity in their stored TIFF.
+fn saved_svg_plates_match(plates: &[PlateFile], main: &str) -> bool {
+    plates.iter().all(|plate| {
+        use super::place::dcs::{MAX_PLATE_FILE, plate_file_path};
+        let Some(path) = plate_file_path(main, &plate.name).filter(|_| plate.size <= MAX_PLATE_FILE) else { return false };
+        if let Some(hash) = &plate.hash {
+            fileio::hash_file(&path, plate.size).as_ref() == Some(hash)
+        } else {
+            file_stamp(&path).is_some_and(|(size, modified)| size == plate.size && modified.unwrap_or(0) == plate.modified)
+        }
+    })
+}
+
+fn resolve_svg_href(
+    link: &mut LinkInfo,
+    recovered: Option<&RecoveredImage>,
+    found: Option<&(String, String)>,
+    proxy_plates_verified: bool,
+    plates: &Arc<Vec<PlateFile>>,
+) -> (bool, Option<SvgLinkCheck>) {
+    let selected = found.map(|(path, hash)| (path, Some(hash))).or_else(|| recovered.map(|r| (&r.link.path, r.link.hash.as_ref())));
+    let Some((path, hash)) = selected else {
+        return (false, Some(SvgLinkCheck::Unavailable));
+    };
+    let same_bytes = link.hash.as_ref().is_some_and(|saved| Some(saved) == hash);
+    let recovered_without_hash = link.hash.is_none() && recovered.is_some_and(|r| r.link.path == *path);
+    let check = if !proxy_plates_verified || (!same_bytes && !recovered_without_hash) {
+        Some(SvgLinkCheck::Unverified)
+    } else {
+        (!plates.is_empty()).then(|| SvgLinkCheck::Plates(plates.clone()))
+    };
+    let keeps_href = found.is_some() && recovered.is_none_or(|r| link.path != r.link.path);
+    if keeps_href {
+        link.path.clone_from(path);
+    }
+    (keeps_href, check)
+}
+
+fn readable_svg_href(link: &LinkInfo, base: LinkBase<'_>, reads: &mut OutputImageCache) -> Option<(String, String)> {
+    primary_places(link, base).find_map(|path| {
+        watch_output_file(&path);
+        let candidates = reads.svg_reads.as_mut()?;
+        let hash = candidates.entry(path.clone()).or_insert_with(|| fileio::hash_file(&path, file_stamp(&path)?.0));
+        hash.clone().map(|hash| (path, hash))
+    })
+}
+
+/// Read a linked raster for output. An alternate file must draw the exact image the shared key
+/// represents, including any renamed spot plates, or have the bytes that every link drawing the key
+/// records.
+fn output_image(
+    key: &str,
+    link: &LinkInfo,
+    (base, search): (LinkBase, OutputSearch),
+    proxy: Option<&Arc<Vec<u8>>>,
+    check: OutputImageCheck,
+    (seen, decoded): (&mut BTreeSet<String>, &mut OutputImageCache),
+) -> Option<RecoveredImage> {
+    let mut files =
+        search.places(link, base).filter(|path| seen.insert(path.clone())).inspect(|path| watch_output_file(path)).filter_map(found_at).map(
+            |mut file| {
+                file.relative = Some(base.relative.and_then(|from| relative_to_document(&file.path, from)));
+                file
+            },
+        );
+    let first = files.next()?;
+    let primary = follow_from(&link.path, base.doc, base.doc, fileio::document_path);
+    let check = if search != OutputSearch::Copies && primary.as_deref() == Some(first.path.as_str()) { check } else { OutputImageCheck::Alternate };
+    read_output_image(key, link, first, proxy, check, decoded)
+        .or_else(|| files.find_map(|file| read_output_image(key, link, file, proxy, OutputImageCheck::Alternate, decoded)))
+}
+
+struct DecodedOutputImage {
+    bytes: Arc<Vec<u8>>,
+    image: RasterImage,
+    hash: String,
+}
+
+type SvgPlateCheck = (String, SvgSourceIdentity);
+
+/// Cache only this preparation pass. A candidate can be valid for a different link group,
+/// whose original identity and plate mapping must still be checked independently.
+pub(super) struct OutputImageCache {
+    candidates: BTreeMap<String, Option<Arc<DecodedOutputImage>>>,
+    bytes_left: usize,
+    /// The result of reading each main file for SVG, including files that failed to decode
+    /// or were too large to keep in the decoded cache.
+    svg_reads: Option<BTreeMap<String, Option<String>>>,
+    svg_dcs_sources: BTreeMap<String, Option<bool>>,
+    svg_plate_checks: BTreeMap<SvgPlateCheck, bool>,
+    /// While the image to output for each key is looked for, the hash that all the links drawing the
+    /// key record; `None` when they record different ones or none. A file that doesn't reproduce the
+    /// key stands for all of them only with that hash.
+    key_hashes: BTreeMap<String, Option<String>>,
+}
+
+impl OutputImageCache {
+    fn new() -> Self {
+        Self {
+            candidates: BTreeMap::new(),
+            bytes_left: 64 << 20,
+            svg_reads: None,
+            svg_dcs_sources: BTreeMap::new(),
+            svg_plate_checks: BTreeMap::new(),
+            key_hashes: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn for_art(art: OutputArt<'_>) -> Self {
+        Self { svg_reads: matches!(art, OutputArt::AllWithReadableLinks(_)).then(BTreeMap::new), ..Self::new() }
+    }
+
+    /// Drop decoded pixels while nested placements run their own recovery.
+    /// Keep the SVG fingerprints and plate checks for subsequent href resolution.
+    pub(super) fn finish_primary(&mut self) {
+        *self = Self {
+            svg_reads: self.svg_reads.take(),
+            svg_dcs_sources: std::mem::take(&mut self.svg_dcs_sources),
+            svg_plate_checks: std::mem::take(&mut self.svg_plate_checks),
+            ..Self::new()
+        };
+    }
+
+    fn verify_svg_plates(&mut self, key: &str, link: &LinkInfo, path: &str, preview: Option<&Arc<Vec<u8>>>) -> bool {
+        let saved_dcs = preview.is_some_and(|bytes| fileio::has_dcs_identity(bytes));
+        let mut file = None;
+        if !saved_dcs {
+            // A legacy preview has no plate identity. Classify the main source even when its
+            // plate pixels could not be decoded, or only its href and hash have been read.
+            let source_dcs = self.svg_dcs_sources.get(path).copied().unwrap_or_else(|| {
+                file = found_at(path.to_owned());
+                let dcs = file.as_mut().and_then(probe_dcs_file);
+                self.svg_dcs_sources.insert(path.to_owned(), dcs);
+                dcs
+            });
+            match source_dcs {
+                Some(false) => return true,
+                None => return false,
+                Some(true) => {}
+            }
+        }
+        let identity = (key.to_owned(), svg_source_identity(path, link));
+        if let Some(&verified) = self.svg_plate_checks.get(&identity) {
+            return verified;
+        }
+        file.or_else(|| found_at(path.to_owned()))
+            .and_then(|file| read_output_image(key, link, file, preview, OutputImageCheck::VerifyOriginal, self))
+            .is_some()
+    }
+
+    fn cached(&mut self, file: &mut Found) -> Option<Arc<DecodedOutputImage>> {
+        if let Some(decoded) = self.candidates.get(&file.path) {
+            return decoded.clone();
+        }
+        let decoded = self.decode(file).map(Arc::new);
+        let bytes = decoded.as_ref().map_or(0, |image| {
+            let blob = &image.image.blob.bytes;
+            image.bytes.len().saturating_add(if Arc::ptr_eq(&image.bytes, blob) { 0 } else { blob.len() })
+        });
+        if self.candidates.len() < 128
+            && let Some(left) = self.bytes_left.checked_sub(bytes)
+        {
+            self.bytes_left = left;
+            self.candidates.insert(file.path.clone(), decoded.clone());
+        }
+        decoded
+    }
+
+    fn decode(&mut self, file: &mut Found) -> Option<DecodedOutputImage> {
+        let bytes = file.read().inspect_err(|_| watch_output_read_failure(&file.path, u64::MAX)).ok();
+        let hash = bytes.as_ref().map(|bytes| hash_bytes(bytes));
+        if let Some(reads) = &mut self.svg_reads {
+            reads.insert(file.path.clone(), hash.clone());
+        }
+        let (bytes, hash) = (bytes?, hash?);
+        watch_output_hash(&file.path, bytes.len() as u64, || hash.clone());
+        use super::place::dcs;
+        let is_dcs = dcs::is_dcs(&bytes);
+        if self.svg_reads.is_some() {
+            self.svg_dcs_sources.insert(file.path.clone(), Some(is_dcs));
+        }
+        let mut image = if is_dcs { dcs::read(&bytes, Some(&file.path)).map(|art| art.img) } else { fileio::raster_image(&bytes) }.ok()?;
+        image.blob = readable(image.blob, kept_unread(&bytes), false).ok()?;
+        let bytes = if bytes.as_slice() == image.blob.bytes.as_slice() { image.blob.bytes.clone() } else { Arc::new(bytes) };
+        Some(DecodedOutputImage { bytes, image, hash })
+    }
+}
+
+fn read_output_image(
+    key: &str,
+    link: &LinkInfo,
+    file: Found,
+    proxy: Option<&Arc<Vec<u8>>>,
+    check: OutputImageCheck,
+    cache: &mut OutputImageCache,
+) -> Option<RecoveredImage> {
+    let path = cache.svg_reads.as_ref().map(|_| file.path.clone());
+    let recovered = recover_output_image(key, link, file, proxy, check, cache);
+    if let Some(path) = path
+        && (cache.svg_dcs_sources.get(&path) == Some(&Some(true)) || proxy.is_some_and(|bytes| fileio::has_dcs_identity(bytes)))
+    {
+        cache.svg_plate_checks.insert((key.to_owned(), svg_source_identity(&path, link)), recovered.is_some());
+    }
+    recovered
+}
+
+fn recover_output_image(
+    key: &str,
+    link: &LinkInfo,
+    mut file: Found,
+    proxy: Option<&Arc<Vec<u8>>>,
+    check: OutputImageCheck,
+    decoded: &mut OutputImageCache,
+) -> Option<RecoveredImage> {
+    let svg = decoded.svg_reads.is_some();
+    let key_hash = decoded.key_hashes.get(key).filter(|_| !svg_link_key(key)).cloned();
+    let decoded = decoded.cached(&mut file)?;
+    let mut img = decoded.image.clone();
+    let original = &decoded.image.blob;
+    let hash = &decoded.hash;
+    let renamed = rename_image_plates(original, &link.plate_names).ok()?;
+    let blob = renamed.as_ref().unwrap_or(original);
+    let proxy_bytes = proxy.map(|p| p.as_slice());
+    let sidecars = !original.plate_files().is_empty();
+    let saved_dcs = proxy_bytes.is_some_and(fileio::has_dcs_identity);
+    let unread_original = check != OutputImageCheck::Alternate
+        && !saved_dcs
+        && proxy_bytes.is_some_and(|preview| {
+            unread_preview_key(link, preview).is_some_and(|preview_key| {
+                matches_image_key(key, &preview_key)
+                    || (svg_link_key(key)
+                        && vectorcraft_doc::links::missing_placeholder().is_some_and(|placeholder| placeholder == preview)
+                        && matches_image_key(key, &format!("img-{}", &preview_key[3..])))
+            })
+        });
+    if !unread_original
+        && (check != OutputImageCheck::Original || sidecars || saved_dcs)
+        && !matches_output_image(key, link, original, blob, proxy_bytes)
+    {
+        // The stored link hash identifies the source even when its pixels were converted another
+        // way before they were stored, and in SVG imports, which key the stored pixels and the
+        // path separately. Every link that draws the key has to record it.
+        let recorded = link.hash.as_ref() == Some(hash) && key_hash.is_none_or(|all| all.as_ref() == Some(hash));
+        let same_source = !sidecars && !saved_dcs && recorded;
+        // Legacy previews lack the timestamps needed to reproduce the TIFF key. Print can use
+        // readable plates at the original path, but SVG must warn when it cannot verify the href.
+        let legacy_original = check == OutputImageCheck::Original
+            && !svg
+            && Path::new(&link.path).is_absolute()
+            && sidecars
+            && proxy_bytes.is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
+            && !saved_dcs
+            && link.hash.as_ref() == Some(hash);
+        if !same_source && !legacy_original {
+            return None;
+        }
+    }
+    // A file read as it is keeps its own type; one turned upright keeps its converted type.
+    let mime = match fileio::format_for_name(link.name()) {
+        Some(f) if blob.bytes.as_slice() == decoded.bytes.as_slice() => f.mime.to_string(),
+        _ => blob.mime.clone(),
+    };
+    img.blob = ImageBlob { mime, bytes: blob.bytes.clone(), proxy: proxy.cloned(), file_font: Default::default() };
+    img.key = key.to_string();
+    Some(RecoveredImage { image: img, link: file.link_hashed(hash.clone(), link), unread: unread_original })
+}
+
+/// A paste can retain the source key after rewriting the TIFF. New previews record the
+/// rewritten TIFF's key. Older pastes can still verify against the original, unrenamed TIFF.
+fn matches_output_image(key: &str, link: &LinkInfo, original: &ImageBlob, drawn: &ImageBlob, proxy: Option<&[u8]>) -> bool {
+    let saved = proxy.and_then(fileio::preview_dcs_key);
+    let matches = |original: &ImageBlob, drawn: &ImageBlob| {
+        saved.map_or_else(
+            || {
+                matches_image_key(key, &linked_image_key(drawn.content_key(), link))
+                    || (!std::ptr::eq(original, drawn) && matches_image_key(key, &original.content_key()))
+            },
+            |saved| saved == drawn.content_key(),
+        )
+    };
+    matches(original, drawn)
+        || proxy.and_then(fileio::preview_dcs_stamps).and_then(|stamps| restamp_plates(original, stamps)).is_some_and(|restamped| {
+            rename_image_plates(&restamped, &link.plate_names).is_ok_and(|renamed| matches(&restamped, renamed.as_ref().unwrap_or(&restamped)))
+        })
+}
+
+/// Only the comparison uses the preview's sidecar timestamps. Output keeps the candidate's plates.
+fn restamp_plates(blob: &ImageBlob, stamps: Vec<u64>) -> Option<ImageBlob> {
+    let mut files = blob.plate_files();
+    if files.is_empty() || files.len() != stamps.len() {
+        return None;
+    }
+    for (file, stamp) in files.iter_mut().zip(stamps) {
+        file.modified = stamp;
+    }
+    let plates = blob.separated()?;
+    ImageBlob::separated_tiff_clipped(&plates, fileio::ppi::resolution(&blob.bytes), &files, blob.separated_clip().as_ref())
+}
+
+/// A stored image key may have copy numbers from pasting or adopting art with an image collision.
+pub(super) fn matches_image_key(stored: &str, content: &str) -> bool {
+    let mut parts = stored.split(' ');
+    parts.next() == Some(content) && parts.all(|part| part.parse::<u32>().is_ok_and(|number| number >= 2))
+}
+
+/// SVG imports use `img-<pixel hash>-img<path hash>`, before any copy numbers.
+fn svg_link_key(stored: &str) -> bool {
+    let Some(key) = stored.split(' ').next() else { return false };
+    let Some((pixels, path)) = key.strip_prefix("img-").and_then(|key| key.split_once("-img")) else { return false };
+    [pixels, path].into_iter().all(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())) && matches_image_key(stored, key)
+}
+
+/// Imported links that have never been read use a key derived from the preview bytes and stored path.
+/// Callers may use this only for a file found at the original path.
+pub(super) fn unread_preview_key(link: &LinkInfo, preview: &[u8]) -> Option<String> {
+    (link.hash.is_none() && link.size.is_none() && Path::new(&link.path).is_absolute())
+        .then(|| format!("{}-{}", hash_bytes(preview), hash_bytes(link.path.as_bytes())))
 }
 
 /// The linked files of the open document `st` that `links.findFiles` looks for, each with the
@@ -905,11 +1732,13 @@ pub(crate) fn files_to_find(st: &crate::DocState, ids: Option<&[NodeId]>) -> Vec
 /// Nothing is decoded here.
 pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: bool) {
     let made = full.proxy.clone().filter(|_| linked);
-    let blob = match d.images.get(key) {
+    let old = d.images.get(key);
+    let kept_preview = old.is_some_and(|b| b.proxy.is_some());
+    let blob = match old {
         Some(b) if !b.is_proxy() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
         old => ImageBlob { proxy: old.and_then(|b| b.proxy.clone()).or(made), ..full },
     };
-    let blob = if linked { fileio::preview_with_clip(blob) } else { blob };
+    let blob = if linked { fileio::preview_with_metadata(blob, kept_preview) } else { blob };
     d.images.insert(key.to_string(), blob);
 }
 
@@ -949,6 +1778,16 @@ pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> 
     Ok(blob)
 }
 
+/// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'
+/// image store as [`readable_and_kept`] does. The store takes no CMYK image, so one is not decoded.
+pub(crate) fn keep_pixels(blob: &ImageBlob) {
+    if !blob.is_cmyk()
+        && let Some((_, Some(pixels))) = blob.clone().checked_with_pixels(false)
+    {
+        vectorcraft_render::keep_decoded_image(blob, pixels);
+    }
+}
+
 /// The linked image file `bytes` (read from `path`, when there is one), read with its preview: a
 /// DCS file's plates, else its image ([`super::place::dcs::raster`]); an error when its pixels
 /// can't be read ([`readable`]). A PNG or TIFF that Unembed wrote from a PSD or PSB file's image
@@ -978,11 +1817,15 @@ pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, Str
         ImageBlob::separated_tiff_clipped(&separated, fileio::ppi::resolution(&blob.bytes), &blob.plate_files(), blob.separated_clip().as_ref())
             .ok_or("could not store image plates")?;
     renamed.proxy = blob.proxy.clone();
-    Ok(Some(renamed))
+    Ok(Some(fileio::preview_with_dcs_key(renamed)))
 }
 
 fn apply_plate_names(blob: ImageBlob, link: &LinkInfo) -> Result<ImageBlob> {
     Ok(rename_image_plates(&blob, &link.plate_names).map_err(|reason| EngineError::Other(format!("{}: {reason}", link.path)))?.unwrap_or(blob))
+}
+
+fn linked_image_key(content: String, link: &LinkInfo) -> String {
+    if link.plate_names.is_empty() { content } else { format!("{content}-{}", hash_bytes(format!("{:?}", link.plate_names).as_bytes())) }
 }
 
 fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
@@ -990,7 +1833,7 @@ fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
         let spots = img.blob.spot_plates();
         link.absent_plates = link.plate_names.keys().filter(|from| !spots.iter().any(|(name, _)| name == *from)).cloned().collect();
         img.blob = apply_plate_names(img.blob, &link)?;
-        img.key = format!("{}-{}", img.blob.content_key(), hash_bytes(format!("{:?}", link.plate_names).as_bytes()));
+        img.key = linked_image_key(img.blob.content_key(), &link);
     }
     Ok((link, img))
 }
@@ -1202,12 +2045,19 @@ struct Nested<'a> {
 impl Nested<'_> {
     /// Every root of `d`: the layers (whose own objects are left alone), then the art of symbols,
     /// graph designs and patterns, then [`Document::mounted_art`].
-    fn run(mut self, d: &mut Document) {
+    fn run(self, d: &mut Document) {
+        self.run_on(d, false);
+    }
+
+    fn run_in_layers(self, d: &mut Document) {
+        self.run_on(d, true);
+    }
+
+    fn run_on(mut self, d: &mut Document, layers_too: bool) {
         let first = d.peek_next_id();
         self.next = first;
         for l in d.layers.iter_mut() {
-            // Nothing is picked in the layers themselves, so no layer is clipped.
-            let _ = self.update(l, false);
+            let _ = self.update(l, layers_too);
         }
         for root in d.symbols.iter_mut().map(|s| &mut s.art).chain(d.graph_designs.iter_mut().map(|g| &mut g.art)) {
             self.root(root);
@@ -1225,7 +2075,7 @@ impl Nested<'_> {
     fn root(&mut self, n: &mut Arc<Node>) {
         if !(self.pick)(n) {
             if let Some(placement) = self.update(n, true) {
-                *n = Arc::new(self.clip_group(Arc::clone(n), (placement, FillRule::NonZero)));
+                *n = self.wrap_root(Arc::clone(n), |this, root| Arc::new(this.clip_group(root, (placement, FillRule::NonZero))));
             }
             return;
         }
@@ -1233,12 +2083,22 @@ impl Nested<'_> {
         let mut new = Arc::new(new);
         let _ = self.update(&mut new, true);
         *n = match clip {
-            ClipTo::Path(path) => Arc::new(self.clip_group(new, (path, FillRule::NonZero))),
-            ClipTo::File(file) | ClipTo::Nest(file) => Arc::new(self.clip_group(new, file)),
-            ClipTo::Both { file, placement } => self.clip_both(new, file, placement),
-            ClipTo::BothInside { file, placement } => self.clip_both(new, Some(file), placement),
+            ClipTo::Path(path) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, (path, FillRule::NonZero)))),
+            ClipTo::File(file) | ClipTo::Nest(file) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, file))),
+            ClipTo::Both { file, placement } => self.wrap_root(new, |this, root| this.clip_both(root, file, placement)),
+            ClipTo::BothInside { file, placement } => self.wrap_root(new, |this, root| this.clip_both(root, Some(file), placement)),
             ClipTo::Keep | ClipTo::Off => new,
         };
+    }
+
+    /// The outermost group takes the root's visibility. A forced draw of that group can still
+    /// reach the original artwork through its new clip.
+    fn wrap_root(&mut self, mut root: Arc<Node>, wrap: impl FnOnce(&mut Self, Arc<Node>) -> Arc<Node>) -> Arc<Node> {
+        let visible = root.visible;
+        Arc::make_mut(&mut root).visible = true;
+        let mut group = wrap(self, root);
+        Arc::make_mut(&mut group).visible = visible;
+        group
     }
 
     /// `n` (outside the layer tree when `nested`) with the picked objects under it remade; it stays
@@ -1597,13 +2457,13 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let data = text_param(p, "dataBase64", C)?.ok_or_else(|| bad(C, "give dataBase64"))?;
     let bytes = vectorcraft_format::base64_decode(data).ok_or_else(|| bad(C, "bad dataBase64"))?;
-    let mut img = fileio::raster_image(&bytes)?;
+    let (mut img, kept_colors) = fileio::ImagePolicies::of(doc).embedded(fileio::raster_image(&bytes)?)?;
     img.blob = readable_and_kept(img.blob, kept_unread(&bytes), false)?;
-    let note = img.note.clone();
+    let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).collect();
     s.edit("Replace Image", |d, _| install_with(d, &ids, None, img, Some(Preserve::Fit), None, false))?;
     let mut out = json!({ "replaced": ids_json(&ids) });
-    if let Some(note) = note {
-        out["warnings"] = json!([note]);
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -1833,6 +2693,17 @@ pub(crate) fn file_hidden(path: &str, doc_path: Option<&str>) -> bool {
     !path_shown(path, doc_path) && !matches!(fileio::document_path(path, doc_path), Err(craft_docpath::Refused::Url))
 }
 
+/// Is `link`, a file a document links as a request gives it, a URL and not a file, on every system? A
+/// `file:` URL names a file, and so does a path whose first name is a disk's (`Disk:Work:a.js`,
+/// `Disk:Work/a.js`), which [`craft_docpath::classify`] calls a URL on Windows: a URL has `//` after its
+/// scheme or a known scheme ([`names_url_scheme`]). An unlisted name without `//` (`acme:menu.js`) can't be
+/// told from a disk's, so it counts as a file.
+pub fn is_url(link: &str) -> bool {
+    let link = link.trim();
+    let scheme = link.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//")) || names_url_scheme(link);
+    scheme && craft_docpath::classify(link) == craft_docpath::PathKind::Url
+}
+
 /// Does an SVG of `d` (a document whose links are looked for from `base`) written for the caller
 /// asking now name the file of a linked image that [`file_hidden`] keeps from it? An `<image>`
 /// names its image's file with SVG Options › Images set to Link (`link`), and with Embed when the
@@ -1840,7 +2711,9 @@ pub(crate) fn file_hidden(path: &str, doc_path: Option<&str>) -> bool {
 /// gray or missing names none: the SVG writes gray pixels colorized and leaves out an image
 /// without pixels. The images of the art the SVG writes (opacity masks included) and of the
 /// symbols, patterns and brushes that art uses, as Copy follows them, are checked: the SVG writes
-/// no other resource. A placed document's images are those of the art the SVG draws for it. Hidden
+/// no other resource. A placed document's images are those of the art the SVG draws for it, of the
+/// brushes of its file that this art is drawn with, and of the symbols and patterns those use, also
+/// when effects of `d` are applied already and only that art is left. Hidden
 /// layers and objects are written only with SVG Options › hidden layers kept (`hidden`), in the
 /// layers and in the symbols, patterns and graph designs alike, and template layers never. SVG Tiny
 /// 1.2 (`tiny`) writes no opacity masks ([`svg_written`]). Always `false` without read roots in
@@ -1849,20 +2722,108 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     if crate::file_access::current().is_none() {
         return false;
     }
-    if !d.has_placed() && !names_hidden_image(d, base, link) {
+    if !holds_placed_art(d) && !names_hidden_image(d, base, link) {
         return false;
     }
-    // The writer draws placed documents' art with the pixels their files hold.
-    let placed = d.with_placed_art();
-    let d = &*placed;
+    // The writer draws placed documents' art with the pixels their files hold, and its strokes with
+    // the brushes of those files.
+    let scoped = vectorcraft_brush::with_placed_brushes(d);
+    let (written, placed) = svg_written_with_placed(&scoped.with_placed_art(), hidden, tiny);
+    names_hidden_image(&holding(&written, placed), base, link)
+}
+
+/// Does `d` hold a placed document, in the art of its stored brushes too, or is it drawn with the
+/// brushes of files that were placed in it and are mounted already?
+fn holds_placed_art(d: &Document) -> bool {
+    d.placed_resource_documents().next().is_some() || with_brush_art(d).has_placed()
+}
+
+/// The document of `written`, with `placed`, the art of placed files that it is drawn with, above
+/// its objects.
+fn holding(written: &super::clipboard::Clipboard, placed: Vec<Arc<Node>>) -> Document {
+    let mut doc = written.to_document();
+    doc.layers.extend(placed);
+    doc
+}
+
+/// Does an image of `d`, colorized or not, link a file that [`file_hidden`] keeps from the caller
+/// asking now, or keep a relative path that names folders its path does not? For art taken from
+/// placed files, whose relative paths start at the folders of those files; the links that `own`,
+/// the document those files are placed in, has itself are left out.
+fn links_hidden_image(d: &Document, own: &Document, base: LinkBase) -> bool {
+    fn names(path: &str) -> impl Iterator<Item = &str> {
+        path.split(['/', '\\']).filter(|name| !matches!(*name, "" | "."))
+    }
+    let more = |relative: &str, path: &str| {
+        let kept: Vec<_> = names(relative).skip_while(|name| *name == "..").collect();
+        !names(path).collect::<Vec<_>>().ends_with(&kept)
+    };
+    let hidden = |l: &LinkInfo| file_hidden(&l.path, base.doc) || l.relative.as_deref().is_some_and(|r| more(r, &l.path));
+    let mut kept = BTreeSet::new();
+    with_brush_art(own).visit_images(|_, im| kept.extend(im.link.as_ref().map(|l| (l.path.clone(), l.relative.clone()))));
+    let mut found = false;
+    with_brush_art(d).visit_images(|_, im| {
+        found |= im.link.as_ref().is_some_and(|l| hidden(l) && !kept.contains(&(l.path.clone(), l.relative.clone())));
+    });
+    found
+}
+
+/// Does a native file of `d` in a version that has no placed documents name the file of an image
+/// that the caller asking now may not be shown ([`links_hidden_image`])? It holds placed documents
+/// as groups of their art ([`vectorcraft_format::placed_as_groups`]). The images of `d` itself are
+/// those [`names_hidden_file`] checks. Always `false` without read roots in force.
+pub(crate) fn placed_groups_name_hidden_image(d: &Document, base: LinkBase) -> bool {
+    if crate::file_access::current().is_none() || !with_brush_art(d).has_placed() {
+        return false;
+    }
+    let mut groups = d.clone();
+    vectorcraft_format::placed_as_groups(&mut groups);
+    links_hidden_image(&groups, d, base)
+}
+
+/// Does the copy of the art of `d` that a file carries for other apps name the file of an image that
+/// the caller asking now may not be shown ([`links_hidden_image`]), in the art of a placed document?
+/// That copy holds placed documents as their art, hidden objects included, with the links of the
+/// images in it. An image in the symbols, patterns, brushes and opacity masks of that art counts
+/// too, also where the copy holds its pixels alone. The images of `d` itself are those
+/// [`names_hidden_file`] checks. Always `false` without read roots in force.
+pub(crate) fn placed_art_names_hidden_image(d: &Document, base: LinkBase) -> bool {
+    if crate::file_access::current().is_none() || !holds_placed_art(d) {
+        return false;
+    }
+    let scoped = vectorcraft_brush::with_placed_brushes(d);
+    let mounted = scoped.with_placed_art();
+    let view = with_brush_art(&mounted);
+    let mut art = vec![];
+    view.visit_placed(|n, _| art.push(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n)));
+    let expanded = |n: &Node| Some(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n));
+    let (written, placed) = super::clipboard::Clipboard::gather_with_placed(&mounted, art, &expanded);
+    links_hidden_image(&holding(&written, placed), d, base)
+}
+
+/// The art and resources an SVG writes, from a document with its placed files already mounted and
+/// their brushes named ([`vectorcraft_brush::with_placed_brushes`]). A symbol's art is written
+/// whatever the visibility of its root ([`vectorcraft_doc::symbol_overrides::root_shown`]).
+pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
+    svg_written_with_placed(d, hidden, tiny).0
+}
+
+/// [`svg_written_art`], and the art of placed files that its objects are drawn with but don't hold:
+/// that of the files' brushes, and of the placed documents inside live objects and brushes.
+fn svg_written_with_placed(d: &Document, hidden: bool, tiny: bool) -> (super::clipboard::Clipboard, Vec<Arc<Node>>) {
+    use super::clipboard::Clipboard;
+
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
-    let mut out = super::clipboard::Clipboard::gather(d, art).to_document();
+    let placed = |n: &Node| svg_written(d, n, hidden, tiny);
+    let (gathered, _) = Clipboard::gather_with_placed(d, art, &placed);
+    // Named, as the written symbols don't hold the base symbol of a variant.
+    let mut out = gathered.with_template_names().into_owned();
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
     };
     for s in &mut out.symbols {
-        s.art = written(&s.art);
+        s.art = written(&vectorcraft_doc::symbol_overrides::root_shown(&s.art));
     }
     for g in &mut out.graph_designs {
         g.art = written(&g.art);
@@ -1870,14 +2831,103 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     for p in &mut out.patterns {
         p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
     }
-    names_hidden_image(&out, base, link)
+    // Followed again in the written art: the SVG leaves out a definition that only left out objects
+    // use.
+    let mut src = d.clone();
+    src.symbols = out.symbols;
+    src.graph_designs = out.graph_designs;
+    src.patterns = out.patterns;
+    Clipboard::gather_with_placed(&src, out.nodes, &placed)
+}
+
+/// [`svg_written_art`] of an SVG Tiny 1.2 file, before its raster effects become images and its
+/// halftones dots. The file has no masks, but such an image, or such dots, are made from the masked
+/// art inside their object: the opacity masks there stay, also those in the symbols, patterns and
+/// graph designs that the object uses. The others go.
+pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboard::Clipboard {
+    use super::clipboard::Clipboard;
+
+    fn restore<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
+        // A name means the first definition that has it, so that one goes into the map last.
+        let mut drawn: BTreeMap<String, T> = drawn.into_iter().rev().map(|t| (name(&t).to_owned(), t)).collect();
+        for t in all {
+            if let Some(whole) = drawn.remove(name(t)) {
+                *t = whole;
+            }
+        }
+    }
+
+    // `bare`: outside those images, where the art of placed files has no masks either.
+    let gather = |src: &Document, nodes: Vec<Node>, bare: bool| Clipboard::gather_with_placed(src, nodes, &|n| svg_written(d, n, hidden, bare)).0;
+    let masked = svg_written_art(d, hidden, false);
+    let mut whole = d.clone();
+    whole.symbols = masked.symbols;
+    whole.patterns = masked.patterns;
+    whole.graph_designs = masked.graph_designs;
+    let mut bare = whole.clone();
+    let resources = |d: &mut Document, images: &mut Vec<Node>| {
+        let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+        let designs = d.graph_designs.iter_mut().map(|g| &mut g.art);
+        for n in symbols.chain(designs).chain(d.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+            drop_masks_outside_images(&whole, Arc::make_mut(n), images);
+        }
+    };
+    resources(&mut bare, &mut vec![]);
+    let (mut nodes, mut images) = (masked.nodes, vec![]);
+    for n in &mut nodes {
+        drop_masks_outside_images(&whole, n, &mut images);
+    }
+    // Only the images in the resources that the remaining art uses are written.
+    let used = gather(&bare, nodes, true);
+    let mut reached = whole.clone();
+    reached.symbols = used.symbols;
+    reached.patterns = used.patterns;
+    reached.graph_designs = used.graph_designs;
+    resources(&mut reached, &mut images);
+    let drawn = gather(&whole, images, false);
+    restore(&mut bare.symbols, drawn.symbols, |s| &s.name);
+    restore(&mut bare.patterns, drawn.patterns, |p| &p.name);
+    restore(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
+    gather(&bare, used.nodes, true)
+}
+
+/// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
+/// object that SVG Tiny 1.2 preparation draws into an image or a halftone. Those objects are added
+/// to `images`.
+fn drop_masks_outside_images(d: &Document, n: &mut Node, images: &mut Vec<Node>) {
+    use vectorcraft_render::effects::addons::halftone::has_halftone;
+
+    fn drop_in(d: &Document, n: &mut Node, shown: bool, baked: bool, images: &mut Vec<Node>) {
+        use super::rasterfx::{bakes_whole, tiny_svg_image, tiny_svg_paint_image};
+
+        if n.extras().mask.is_some() {
+            n.extras_mut().mask = None;
+        }
+        // Hidden objects become no images. Their halftones are made.
+        let shown = shown && n.visible;
+        let baked = baked || bakes_whole(n);
+        if has_halftone(n) || shown && tiny_svg_image(d, n, baked) {
+            images.push(n.clone());
+            return;
+        }
+        if shown {
+            images.extend(tiny_svg_paint_image(d, n));
+        }
+        // Preparation looks for images only in the members of layers and groups.
+        let shown = shown && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+        for c in n.children_mut().into_iter().flatten() {
+            drop_in(d, Arc::make_mut(c), shown, baked, images);
+        }
+    }
+    drop_in(d, n, true, false, images);
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
 /// hidden layer or object is left out unless `hidden`, a template layer's art always, a disabled
 /// opacity mask's art, and with SVG Tiny 1.2 (`tiny`) every opacity mask's art. A placed document
 /// is the art the writer draws for it. Only layers and groups lose members; other objects keep
-/// theirs as they are.
+/// theirs as they are. A hidden clipping path that is left out still clips, so it stays without what
+/// it paints ([`super::fileio::keep_clip_outline`]).
 fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node> {
     if !(n.visible || hidden) {
         return None;
@@ -1893,10 +2943,19 @@ fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node>
     if n.extras().mask.is_some() {
         n.extras_mut().mask = mask;
     }
+    let clips = n.clips();
     match &mut n.kind {
         NodeKind::Layer { template: true, children, .. } => children.clear(),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            *children = children.iter().filter_map(|c| svg_written(d, c, hidden, tiny)).map(std::sync::Arc::new).collect();
+            let member = |(i, c): (usize, &std::sync::Arc<Node>)| {
+                if clips && i == 0 && !c.visible && !hidden {
+                    let mut outline = Node::clone(c);
+                    super::fileio::keep_clip_outline(&mut outline);
+                    return Some(outline);
+                }
+                svg_written(d, c, hidden, tiny)
+            };
+            *children = children.iter().enumerate().filter_map(member).map(std::sync::Arc::new).collect();
         }
         _ => {}
     }
@@ -2003,6 +3062,45 @@ impl Resolved {
     }
 }
 
+/// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
+/// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
+pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return (true, true) };
+    let view = with_brush_art(d);
+    let mut shows_placeholder = false;
+    let mut shows_preview = false;
+    view.visit_stored(|n, _| {
+        if !(shows_placeholder && shows_preview)
+            && let Some((_, key, placed)) = linked(n)
+            && let Some(blob) = view.images.get(key)
+            && blob.is_proxy()
+        {
+            if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+                shows_placeholder = true;
+            } else {
+                shows_preview = true;
+            }
+        }
+    });
+    (shows_placeholder, shows_preview)
+}
+
+/// The keys of the linked images of `d` that show a preview or a placeholder, their files not read,
+/// wherever they are stored.
+pub(crate) fn previewed_images(d: &Document) -> BTreeSet<String> {
+    let view = with_brush_art(d);
+    let mut keys = BTreeSet::new();
+    view.visit_stored(|n, _| {
+        if let Some((_, key, None)) = linked(n)
+            && previewing(&view, key)
+            && !keys.contains(key)
+        {
+            keys.insert(key.to_string());
+        }
+    });
+    keys
+}
+
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are
 /// read again (their images had the preview), modified ones are read again when `update`, links
 /// found away from their path take the new path. A link nothing is known of whose image, or placed
@@ -2025,7 +3123,13 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     // away from its path or read again.
     let mut moved: Vec<(String, String, bool, LinkInfo)> = vec![];
     let mut image_reads = ImageReads::new();
-    for g in groups(d, None) {
+    let mut groups = groups(d, None).into_iter();
+    loop {
+        // The caller discards the result on cancellation.
+        if vectorcraft_doc::cancel::is_cancelled() {
+            return out;
+        }
+        let Some(g) = groups.next() else { break };
         let row = rows(std::iter::once(&g), base.doc);
         let shows_preview = match g.document {
             None => previewing(d, &g.key),
@@ -2153,6 +3257,27 @@ fn link_mut(n: &mut Node) -> Option<&mut LinkInfo> {
         NodeKind::PlacedDocument(p) => Some(&mut p.link),
         _ => None,
     }
+}
+
+/// Retarget all instances sharing a recovered placed document's bytes in the output copy.
+pub(super) fn use_placed_sources(d: &mut Document, sources: &BTreeMap<String, LinkInfo>) {
+    if sources.is_empty() {
+        return;
+    }
+    let pick = |n: &Node| {
+        matches!(&n.kind, NodeKind::PlacedDocument(p) if sources.get(&p.key)
+        .is_some_and(|link| *link != p.link))
+    };
+    let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+        let mut out = n.clone();
+        if let NodeKind::PlacedDocument(p) = &mut out.kind
+            && let Some(link) = sources.get(&p.key)
+        {
+            p.link.clone_from(link);
+        }
+        (out, ClipTo::Keep)
+    };
+    editing_brush_art(d, |d| Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d));
 }
 
 /// Linked image objects (or placed documents) `ids`, in the layers or outside them, link to `link`.
@@ -2448,6 +3573,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     for g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
+        vectorcraft_doc::cancel::check()?;
         match probe(&g, LinkBase::of(st)) {
             (Status::Missing, _) | (_, None) => missing.extend(ids_json(&g.ids)),
             // Unchanged and showing the file: nothing to read unless asked for.
@@ -2458,6 +3584,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
                     Ok(read) => reads.push((g, read)),
                     Err(e) => warnings.push(e.to_string()),
                 },
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                 Err(_) => missing.extend(ids_json(&g.ids)),
             },
         }
@@ -2465,9 +3592,15 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
+    vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
         s.edit("Update Links", |d, _| {
-            editing_brush_art(d, |d| reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g))))
+            editing_brush_art(d, |d| {
+                let before = shown_files(d);
+                reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g)))?;
+                note_given(d, before, |_, _| true);
+                Ok(())
+            })
         })?;
     }
     clear_markers(s, &updated)?;
@@ -2658,8 +3791,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let paths: BTreeSet<&str> = ids.iter().filter_map(|id| image(id).flatten()).map(|l| l.path.as_str()).collect();
         let mut given: BTreeSet<NodeId> = ids.iter().copied().collect();
         let mut more = vec![];
-        doc.visit_stored(|n, _| {
+        doc.visit_stored(|n, place| {
             if let Some((l, _, _)) = linked(n)
+                && !doc.is_variant_art(place.root)
                 && paths.contains(l.path.as_str())
                 && n.id.0 != 0
                 && given.insert(n.id)
@@ -2777,7 +3911,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     warnings.extend(unpreserved);
     if !reads.is_empty() {
-        s.edit("Relink", |d, _| editing_brush_art(d, |d| reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None))))?;
+        s.edit("Relink", |d, _| {
+            editing_brush_art(d, |d| {
+                let before = shown_files(d);
+                reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None))?;
+                note_given(d, before, |_, _| false);
+                Ok(())
+            })
+        })?;
     }
     not_found.sort();
     not_found.dedup();
@@ -2867,7 +4008,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
             let e = fileio::naming_in_error(EngineError::Other(e), &to_text);
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     // A file there that automation may not read isn't taken for the same file.
     let same = |to: &Path, m: &std::fs::Metadata| {
@@ -2948,19 +4089,28 @@ fn linked_param(st: &crate::DocState, doc: &Document, p: &Value, cmd: &str) -> R
     }
 }
 
-/// Per linked image or placed document of `st`, wherever it is stored: its file's status, where it was found when away from
-/// its path, and whether the image shows its preview (each file probed once).
+/// Per linked image or placed document of `st`, wherever it is stored (its copies in the art of symbol
+/// variants too): its file's status, where it was found when away from its path, and whether the image
+/// shows its preview (each file probed once).
 pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     statuses_with_plates(st, None)
 }
 
 pub(crate) fn statuses_with_plates(st: &crate::DocState, scanned: Option<&BTreeSet<NodeId>>) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
+    document_statuses(&st.doc, LinkBase::of(st), scanned)
+}
+
+pub(super) fn document_statuses(
+    doc: &Document,
+    base: LinkBase<'_>,
+    scanned: Option<&BTreeSet<NodeId>>,
+) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
-    for g in groups(&st.doc, None).iter().filter(|g| !g.ids.is_empty()) {
-        let (status, found) = probe_with_plates(g, LinkBase::of(st), scanned);
+    for g in groups(doc, None).iter().filter(|g| g.drawn_ids().next().is_some()) {
+        let (status, found) = probe_with_plates(g, base, scanned);
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
-        let preview = stale(&st.doc, g);
-        out.extend(g.ids.iter().map(|id| (*id, (status, found.clone(), preview))));
+        let preview = stale(doc, g);
+        out.extend(g.drawn_ids().map(|id| (id, (status, found.clone(), preview))));
     }
     out
 }
@@ -2977,8 +4127,8 @@ pub(crate) struct PlateLink {
 pub(crate) fn plate_links(doc: &Document) -> Vec<PlateLink> {
     groups(doc, None)
         .into_iter()
-        .filter(|g| !g.ids.is_empty() && g.plate_files.iter().any(|file| file.hash.is_some()))
-        .map(|g| PlateLink { ids: g.ids, link: g.link, files: g.plate_files })
+        .filter(|g| g.drawn_ids().next().is_some() && g.plate_files.iter().any(|file| file.hash.is_some()))
+        .map(|g| PlateLink { ids: g.drawn_ids().collect(), link: g.link, files: g.plate_files })
         .collect()
 }
 
@@ -3112,8 +4262,8 @@ fn status_rank(status: &str) -> usize {
 /// holds them) or overlap an object that is, as Show DCS Transparency Interactions marks them.
 fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
     /// Each visible DCS image's id, bounds and whether it is transparent, and the bounds of each
-    /// other visible object with its own transparency; bounds are cut to `clip`, the bounds of the
-    /// clipping paths of the clip groups and layers holding the object.
+    /// other visible object with its own transparency; bounds are cut to `clip`, the box that the
+    /// clipping paths of the clip groups and layers holding the object clip to ([`Node::clip_box`]).
     fn walk(d: &Document, n: &Node, held: bool, clip: Option<Rect>, images: &mut Vec<(NodeId, Rect, bool)>, see_through: &mut Vec<Rect>) {
         if !n.visible {
             return;
@@ -3139,13 +4289,13 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             _ => {}
         }
         let Some(children) = n.children() else { return };
-        // A clip group's or clipping layer's first child clips the others.
-        let clip = match &n.kind {
-            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => match children.first().and_then(|c| c.geometric_bounds()) {
-                Some(c) => Some(clip.map_or(c, |o| o.intersect(c))),
-                None => clip,
-            },
-            _ => clip,
+        // A clip group's or clipping layer's first child clips the others, and hides them all when
+        // nothing in it clips.
+        let clip = if n.clips() {
+            let Some(c) = children.first().and_then(|c| c.clip_box(None)) else { return };
+            Some(clip.map_or(c, |o| o.intersect(c)))
+        } else {
+            clip
         };
         for c in children {
             walk(d, c, held || own, clip, images, see_through);
@@ -3183,12 +4333,13 @@ fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) 
     let mut sizes: BTreeMap<u64, u64> = BTreeMap::new();
     // The layer tree's objects, top first as the Layers panel lists them, then the others in the
     // order they are stored (opacity-mask art, symbols, graph designs, patterns, the art of the
-    // stored brushes), each once.
+    // stored brushes), each once. The art of a symbol variant is its base symbol's.
     let doc = with_brush_art(&st.doc);
     let (mut objects, mut nested) = (vec![], vec![]);
     let mut seen = std::collections::HashSet::new();
     doc.visit_stored(|n, place| {
-        if matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) && n.id.0 != 0 && seen.insert(n.id) {
+        let listed = matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) && n.id.0 != 0 && !doc.is_variant_art(place.root);
+        if listed && seen.insert(n.id) {
             if place.in_layers() { objects.push((n, place)) } else { nested.push((n, place)) }
         }
     });
@@ -3286,11 +4437,307 @@ fn go_to(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": id.0, "bounds": [b.x0, b.y0, b.x1, b.y1], "onCanvas": true }))
 }
 
-fn embed(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "links.embed";
-    let st = s.doc()?;
-    let doc = with_brush_art(&st.doc);
-    let kind = |id: &NodeId| stored(&doc, *id).map(|n| &n.kind);
+const EMBED: &str = "links.embed";
+
+/// The images of a `links.embed` that reads some of them from a file or converts them, with what reads
+/// and converts them on any thread ahead of the command ([`Session::prepare_embed`]).
+pub struct EmbedJob {
+    /// Every object the command embeds, in order.
+    ids: Vec<NodeId>,
+    /// The linked ones, with the files they link to.
+    links: EmbedLinks,
+    name: String,
+    shown: EmbedShown,
+    policies: fileio::ImagePolicies,
+}
+
+/// What the linked images of an embed show in their document ([`EmbedRead::shown_in`]).
+pub struct EmbedShown {
+    /// The images the document shows with their own pixels, also those the policies leave as they
+    /// are: they can change before the images are embedded.
+    images: Vec<RasterImage>,
+    /// The links of the images that show their preview.
+    files: Vec<Group>,
+    /// The files of the document its links are looked for from ([`LinkBase::of_files`]).
+    path: Option<String>,
+    links_from: Option<String>,
+}
+
+impl EmbedShown {
+    /// What the objects of `groups` show in the document of `st`, whose art is `doc`
+    /// ([`with_brush_art`]).
+    fn of(st: &crate::DocState, doc: &Document, groups: Vec<Group>) -> Self {
+        let (mut images, mut files) = (BTreeMap::new(), vec![]);
+        for g in groups {
+            if previewing(&st.doc, &g.key) {
+                files.push(g);
+            } else if !images.contains_key(&g.key)
+                && let Some(img) = shown_image(&st.doc, doc, &g)
+            {
+                images.insert(g.key, img);
+            }
+        }
+        Self { images: images.into_values().collect(), files, path: st.path.clone(), links_from: st.links_from.clone() }
+    }
+}
+
+/// The file that `n` links to and what it shows of it.
+fn shown_file(n: &Node) -> Option<ShownFile> {
+    let (link, key, _) = linked(n)?;
+    Some(ShownFile { path: link.path.clone(), hash: link.hash.clone(), key: key.to_owned() })
+}
+
+/// Are `a` and `b` files at the same path, which can be spelled differently?
+fn same_file_path(a: &ShownFile, b: &ShownFile) -> bool {
+    super::findfiles::same_path(Path::new(&a.path), Path::new(&b.path))
+}
+
+/// Are `a` and `b` files at the same path with the same content?
+fn same_file(a: &ShownFile, b: &ShownFile) -> bool {
+    same_file_path(a, b) && if a.hash.is_some() && b.hash.is_some() { a.hash == b.hash } else { a.key == b.key }
+}
+
+/// Every linked object of `d`, wherever it is stored, with the file it links to. An id that several
+/// objects have gives the first one's, as [`stored`] finds it.
+pub(crate) fn shown_files(d: &Document) -> BTreeMap<NodeId, ShownFile> {
+    let mut files = BTreeMap::new();
+    with_brush_art(d).visit_stored(|n, _| {
+        if let Some(file) = shown_file(n) {
+            files.entry(n.id).or_insert(file);
+        }
+    });
+    files
+}
+
+/// After an edit of `d` changed the files of the links it had `before` ([`shown_files`]), notes
+/// which links are new ([`Document::link_given`]): each one that has another file now, unless `again`
+/// says that the edit read its first file again as the second.
+pub(crate) fn note_given(d: &mut Document, mut before: BTreeMap<NodeId, ShownFile>, again: impl Fn(&ShownFile, &ShownFile) -> bool) {
+    for (id, new) in shown_files(d) {
+        match before.remove(&id) {
+            Some(old) if same_file(&old, &new) => {}
+            Some(old) if again(&old, &new) => {
+                if d.link_given.get(id).is_none() {
+                    d.link_given.set(id, LinkGiven::File(old));
+                }
+            }
+            _ => d.link_given.set(id, LinkGiven::new()),
+        }
+    }
+}
+
+/// Gives `preview` the links that an edit made in `base`, which was `before`, for the objects that
+/// show the same file in both: the same edit made links of its own in `preview`, and either document
+/// can be the one that stays. Another object can have the id of one that only `base` holds.
+pub(crate) fn share_new_links(preview: &mut Document, base: &Document, before: &Document) {
+    let new = base.link_given.new_since(&before.link_given);
+    if new.is_empty() {
+        return;
+    }
+    let (in_base, in_preview) = (shown_files(base), shown_files(preview));
+    for (id, link) in new {
+        if in_base.get(&id).zip(in_preview.get(&id)).is_some_and(|(a, b)| same_file(a, b)) {
+            preview.link_given.set(id, link);
+        }
+    }
+}
+
+/// [`note_given`] for a data set applied to `d`: an image given the path it already had is read
+/// again, and one given another path has a new link.
+pub(crate) fn note_dataset_given(d: &mut Document, before: BTreeMap<NodeId, ShownFile>) {
+    note_given(d, before, same_file_path);
+}
+
+/// Notes that the objects linked to files in the subtree of object `id` of `d`, just placed or
+/// linked, have new links ([`Document::link_given`]).
+pub(crate) fn note_new_links(d: &mut Document, id: NodeId) {
+    let mut ids = vec![];
+    if let Some(n) = stored(d, id) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| ids.extend(linked(n).map(|_| n.id)));
+    }
+    ids.into_iter().for_each(|id| d.link_given.set(id, LinkGiven::new()));
+}
+
+/// The link object `id` of a document was given: the one noted ([`Document::link_given`]), else the
+/// link it holds. `None` when it links to no file. `doc` is the document's art ([`with_brush_art`]).
+fn link_given(doc: &Document, id: NodeId) -> Option<LinkGiven> {
+    let file = shown_file(stored(doc, id)?)?;
+    Some(doc.link_given.get(id).cloned().unwrap_or(LinkGiven::File(file)))
+}
+
+/// Are `a` and `b` one link?
+fn same_link(a: &LinkGiven, b: &LinkGiven) -> bool {
+    match (a, b) {
+        (LinkGiven::New(a), LinkGiven::New(b)) => a == b,
+        (LinkGiven::File(a), LinkGiven::File(b)) => same_file(a, b),
+        _ => false,
+    }
+}
+
+/// The linked objects an [`EmbedJob`] embeds, each with the link it had when the job was made.
+#[derive(Clone, Debug)]
+pub struct EmbedLinks(Vec<(NodeId, LinkGiven)>);
+
+impl EmbedLinks {
+    /// How many linked objects the job embeds.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The objects that a document, whose art is `doc` ([`with_brush_art`]), links as it did when
+    /// the job was made ([`Session::still_linked`]).
+    fn left(&self, doc: &Document) -> Vec<NodeId> {
+        self.0.iter().filter(|(id, given)| link_given(doc, *id).is_some_and(|now| same_link(&now, given))).map(|(id, _)| *id).collect()
+    }
+}
+
+/// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
+pub struct EmbedRead {
+    /// [`EmbedJob::links`].
+    links: EmbedLinks,
+    policies: fileio::ImagePolicies,
+    files: FileReads,
+    /// The files the links were looked for from ([`EmbedShown::path`] and [`EmbedShown::links_from`]).
+    looked_from: (Option<String>, Option<String>),
+    /// Each image, by its key, and as the policies take it into the document. An image read from its
+    /// file and the same one stored in the document can differ in resolution or clipping path, and only
+    /// one of two files with the same pixels can have had a profile left out.
+    made: MadeImages,
+}
+
+/// [`EmbedRead::made`].
+type MadeImages = BTreeMap<String, Vec<(RasterImage, EmbeddedImage)>>;
+
+/// The files read for images that show their preview, by the path and the content key of their link;
+/// for one that can't be read, the relative path of the link it was looked for by.
+type FileReads = BTreeMap<(String, String), std::result::Result<FileRead, Option<String>>>;
+
+/// An image as Color Settings' policies take it into a document, with what they warn of
+/// ([`fileio::ImagePolicies::embedded`]).
+type EmbeddedImage = (RasterImage, Option<String>);
+
+impl EmbedJob {
+    /// Every object the command embeds.
+    pub fn ids(&self) -> Vec<u64> {
+        ids_json(&self.ids)
+    }
+
+    /// The linked objects the command embeds, with the files they link to ([`Session::still_linked`]).
+    pub fn links(&self) -> &EmbedLinks {
+        &self.links
+    }
+
+    /// The name of the image it embeds ("photo.tif"), or how many there are ("3 images").
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Read the files and convert the images. A file that can't be read is left for the command to
+    /// report.
+    pub fn read(self) -> Result<EmbedRead> {
+        EmbedRead::make(self.links, self.policies, self.shown, FileReads::new(), MadeImages::new())
+    }
+}
+
+impl EmbedRead {
+    /// Reads and converts what `shown` holds, each image as `policies` take it into a document, with
+    /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among `earlier_files` is not read again, and an image among `earlier`, made for the same
+    /// policies, is not converted again. Whatever else those two hold is dropped.
+    fn make(
+        links: EmbedLinks,
+        policies: fileio::ImagePolicies,
+        shown: EmbedShown,
+        mut earlier_files: FileReads,
+        earlier: MadeImages,
+    ) -> Result<Self> {
+        let (mut files, mut reads) = (FileReads::new(), ImageReads::new());
+        let mut images = shown.images;
+        let base = LinkBase::of_files(shown.path.as_deref(), shown.links_from.as_deref());
+        for g in shown.files {
+            crate::cancel::check()?;
+            let of = (g.link.path.clone(), g.key.clone());
+            let read = earlier_files.remove(&of).and_then(|read| read.ok()).or_else(|| match probe(&g, base) {
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut reads).ok(),
+                _ => None,
+            });
+            images.extend(read.iter().filter(|(_, img)| !img.blob.is_separated()).map(|(_, img)| img.clone()));
+            files.insert(of, read.ok_or(g.link.relative));
+        }
+        let mut made = MadeImages::new();
+        for img in images {
+            if made_of(&made, &img).is_none() {
+                let embedded = match made_of(&earlier, &img) {
+                    Some(embedded) => embedded,
+                    None => {
+                        let (converted, note) = policies.embedded(img.clone())?;
+                        if converted.key != img.key {
+                            keep_pixels(&converted.blob);
+                        }
+                        (converted, note)
+                    }
+                };
+                made.entry(img.key.clone()).or_default().push((img, embedded));
+            }
+        }
+        Ok(Self { links, policies, files, looked_from: (shown.path, shown.links_from), made })
+    }
+
+    /// What the objects show in the document of `st` as it is now: Update Links reads a changed file
+    /// again, and undoing it can show a preview again. An object that was given another link since is
+    /// left out ([`Session::still_linked`]).
+    pub fn shown_in(&self, st: &crate::DocState) -> EmbedShown {
+        let doc = with_brush_art(&st.doc);
+        let ids = self.links.left(&doc);
+        EmbedShown::of(st, &doc, groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect())
+    }
+
+    /// Whether every image and file `shown` holds was read. A file that couldn't be read counts while
+    /// it would be looked for in the same places, not once the document is saved elsewhere: the command
+    /// reports it.
+    pub fn covers(&self, shown: &EmbedShown) -> bool {
+        let same_base = self.looked_from.0 == shown.path && self.looked_from.1 == shown.links_from;
+        let read = |g: &Group| match self.files.get(&(g.link.path.clone(), g.key.clone())) {
+            Some(Ok(_)) => true,
+            Some(Err(relative)) => same_base && *relative == g.link.relative,
+            None => false,
+        };
+        shown.images.iter().all(|img| self.made(img).is_some()) && shown.files.iter().all(read)
+    }
+
+    /// Whether the images are as `policies` take them into a document.
+    pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
+        !self.policies.differ_from(policies)
+    }
+
+    /// The images and files `shown` holds and no others, as `policies` take them into a document, on
+    /// any thread. Those read earlier are not read again; a file that couldn't be read is tried again.
+    pub fn with_shown(self, policies: fileio::ImagePolicies, shown: EmbedShown) -> Result<Self> {
+        let follows = self.follows(&policies);
+        let mut earlier = self.made;
+        if !follows {
+            earlier.clear();
+        }
+        Self::make(self.links, policies, shown, self.files, earlier)
+    }
+
+    /// `img` as it was made, when it is one of the images.
+    fn made(&self, img: &RasterImage) -> Option<EmbeddedImage> {
+        made_of(&self.made, img)
+    }
+}
+
+/// `img` as it is among `made`.
+fn made_of(made: &MadeImages, img: &RasterImage) -> Option<EmbeddedImage> {
+    let same = |own: &RasterImage| own.ppi == img.ppi && own.clip == img.clip && own.icc_left_out == img.icc_left_out;
+    let own = made.get(&img.key)?.iter().find(|(own, _)| same(own));
+    own.map(|(_, made)| made.clone())
+}
+
+/// The objects `links.embed` with `p` embeds in the document of `st`, whose art is `doc`
+/// ([`with_brush_art`]).
+fn embed_ids(st: &crate::DocState, doc: &Document, p: &Value) -> Result<Vec<NodeId>> {
+    const C: &str = EMBED;
+    let kind = |id: &NodeId| stored(doc, *id).map(|n| &n.kind);
     let linked = |id: &NodeId| match kind(id) {
         Some(NodeKind::Image(im)) => im.link.is_some(),
         Some(NodeKind::PlacedDocument(_)) => true,
@@ -3311,6 +4758,25 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(id) = ids.iter().find(|id| separated(id)) {
         return Err(bad(C, format!("object {}: {}", id.0, super::place::dcs::LINK_ONLY)));
     }
+    Ok(ids)
+}
+
+/// The image group `g` of `d` shows with its own pixels, not its preview.
+fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
+    let blob = d.images.get(&g.key)?;
+    let NodeKind::Image(im) = &stored(doc, *g.ids.first()?)?.kind else { return None };
+    let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
+    let ppi = fileio::ppi::resolution(&blob.bytes);
+    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false })
+}
+
+fn embed(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = EMBED;
+    let handed = s.embed_hand_off.take();
+    let st = s.doc()?;
+    let doc = with_brush_art(&st.doc);
+    let kind = |id: &NodeId| stored(&doc, *id).map(|n| &n.kind);
+    let ids = embed_ids(st, &doc, p)?;
     // Placed documents become editable copies of their art: those whose file can be read.
     let (mut documents, mut missing) = (vec![], vec![]);
     for id in ids.iter().copied() {
@@ -3321,26 +4787,70 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| matches!(kind(id), Some(NodeKind::Image(_)))).collect();
     // Images showing their preview take their file's pixels first.
     let (mut done, mut reads) = (vec![], vec![]);
+    // Color Settings' policies apply to the images embedded: the ones they change, by old key.
+    let policies = fileio::ImagePolicies::of(&st.doc);
+    let mut handed = handed.filter(|read| read.follows(&policies));
+    let mut files = handed.as_mut().map(|read| std::mem::take(&mut read.files)).unwrap_or_default();
     let mut image_reads = ImageReads::new();
+    let take_in = |img: RasterImage| match handed.as_ref().and_then(|read| read.made(&img)) {
+        Some(made) => Ok(made),
+        None => policies.embedded(img),
+    };
+    let (mut recolored, mut warnings) = (BTreeMap::new(), Vec::<String>::new());
+    // The colors the color masks of those images hide, in the numbers of their new pixels.
+    let mut hidden = vec![];
+    let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
+        let mask = |id: &NodeId| stored(&doc, *id).and_then(Document::color_mask_of).filter(|m| !m.colors.is_empty());
+        // The policies read the colors as numbers of the pixels they change.
+        let new = |m: &ColorMask| {
+            let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+            policies.picked_colors(blob, &colors).unwrap_or(colors)
+        };
+        ids.iter().filter_map(|id| Some((*id, new(mask(id)?)))).collect()
+    };
     for g in groups(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
+            if !recolored.contains_key(&g.key)
+                && let Some(shown) = shown_image(&st.doc, &doc, &g)
+            {
+                let (made, note) = take_in(shown)?;
+                warnings.extend(note.filter(|note| !warnings.contains(note)));
+                recolored.insert(g.key.clone(), made);
+            }
+            // An image that keeps its own pixels keeps the colors its mask hides.
+            if recolored.get(&g.key).is_some_and(|made| made.key != g.key)
+                && let Some(blob) = st.doc.images.get(&g.key)
+            {
+                hidden.extend(hides(&g.ids, blob));
+            }
             done.extend(g.ids);
             continue;
         }
-        match probe(&g, LinkBase::of(st)) {
-            (Status::Ok | Status::Modified, Some(mut f)) => match read_image(&mut f, &g.link, &mut image_reads) {
-                // One showing its preview is a DCS file only its file tells.
-                Ok((_, img)) if img.blob.is_separated() => {
-                    return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
-                }
-                Ok(read) => {
-                    done.extend(&g.ids);
-                    reads.push((g.ids, read));
-                }
-                Err(_) => missing.extend(g.ids),
+        // What was read ahead of the command is not read again, nor is a file that couldn't be read
+        // then: it is reported missing even when it can be read by now.
+        let read = match files.remove(&(g.link.path.clone(), g.key.clone())) {
+            Some(read) => read.ok(),
+            None => match probe(&g, LinkBase::of(st)) {
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
+                _ => None,
             },
-            _ => missing.extend(g.ids),
+        };
+        let Some((link, img)) = read else {
+            missing.extend(g.ids);
+            continue;
+        };
+        // One showing its preview is a DCS file only its file tells.
+        if img.blob.is_separated() {
+            return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
         }
+        let (own_key, own) = (img.key.clone(), img.blob.clone());
+        let (img, note) = take_in(img)?;
+        warnings.extend(note.filter(|note| !warnings.contains(note)));
+        if img.key != own_key {
+            hidden.extend(hides(&g.ids, &own));
+        }
+        done.extend(&g.ids);
+        reads.push((g.ids, (link, img)));
     }
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
@@ -3352,21 +4862,44 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 for id in &done {
                     if let Some(Node { kind: NodeKind::Image(im), .. }) = d.stored_node_mut(*id) {
                         im.link = None;
+                        if let Some(img) = recolored.get(&im.key) {
+                            im.key.clone_from(&img.key);
+                        }
                     }
                 }
-                documents.iter().try_for_each(|id| super::place::document::expand(d, *id, C))
+                for (id, colors) in hidden {
+                    if let Some(n) = d.stored_node_mut(id) {
+                        super::set_hidden_colors(n, colors);
+                    }
+                }
+                for (old, img) in recolored {
+                    if old != img.key {
+                        store_image(d, &img.key, img.blob, false);
+                    }
+                }
+                documents.iter().try_for_each(|id| super::place::document::expand(d, *id, C))?;
+                super::intertwine::check_placed(d, &documents, C)
             })
         })?;
     }
     done.extend(documents);
-    Ok(json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) }))
+    let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 /// The raster formats Unembed writes, by extension.
 const UNEMBED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"];
 
-/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha).
-fn convert_image(bytes: &[u8], ext: &str) -> std::result::Result<Vec<u8>, String> {
+/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha). The file
+/// carries the ICC profile the image embeds. GIF and BMP have no place for one, so an image with a
+/// profile is converted from it to sRGB there, and so is a gray one in JPEG, which is written in RGB.
+/// A `colorized` image keeps its numbers in every format: they are the tints of its paint.
+fn convert_image(bytes: &[u8], ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
+    use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
+
     let format = match ext.to_ascii_lowercase().as_str() {
         "png" => craft_image_codecs::Format::Png,
         "jpg" | "jpeg" => craft_image_codecs::Format::Jpeg,
@@ -3380,21 +4913,63 @@ fn convert_image(bytes: &[u8], ext: &str) -> std::result::Result<Vec<u8>, String
     opts.limits.max_alloc = vectorcraft_doc::MAX_RASTER_ALLOC;
     opts.limits.max_width = u32::MAX;
     opts.limits.max_height = u32::MAX;
-    let img = craft_image_codecs::decode_with(bytes, &opts).map_err(|e| e.to_string())?;
-    let raw = if format == craft_image_codecs::Format::Jpeg {
-        let rgb: Vec<u8> = img.to_rgba8().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        craft_image_codecs::Image::from_raw(
-            img.width(),
-            img.height(),
-            craft_image_codecs::ChannelLayout::Rgb,
-            craft_image_codecs::SampleType::U8,
-            rgb,
-        )
-        .map_err(|e| e.to_string())?
-    } else {
-        img
+    let img = vectorcraft_doc::decode::decode_stored(bytes, &opts).map_err(|e| e.to_string())?;
+    let (width, height) = img.dimensions();
+    let own = matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba);
+    let converts = || !colorized && vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), own).is_some();
+    let raw = match format {
+        Format::Jpeg => {
+            let icc = img.icc.clone().filter(|icc| own && vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB "));
+            let rgba = if icc.is_some() || colorized { img.to_rgba8() } else { vectorcraft_doc::source_icc::shown_rgba8(&img) };
+            let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            Image::from_raw(width, height, ChannelLayout::Rgb, SampleType::U8, rgb).map_err(|e| e.to_string())?.with_icc(icc)
+        }
+        Format::Gif | Format::Bmp if converts() => {
+            let rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
+            let px = rgba.as_chunks::<4>().0.iter();
+            let (layout, samples) = match img.layout() {
+                ChannelLayout::Gray => (ChannelLayout::Gray, px.map(|p| p[0]).collect()),
+                ChannelLayout::GrayA => (ChannelLayout::GrayA, px.flat_map(|p| [p[0], p[3]]).collect()),
+                ChannelLayout::Rgb => (ChannelLayout::Rgb, px.flat_map(|p| [p[0], p[1], p[2]]).collect()),
+                _ => (ChannelLayout::Rgba, rgba),
+            };
+            Image::from_raw(width, height, layout, SampleType::U8, samples).map_err(|e| e.to_string())?
+        }
+        _ => img,
     };
     craft_image_codecs::encode(&raw, format, &craft_image_codecs::EncodeOptions::default()).map_err(|e| e.to_string())
+}
+
+/// The colors `colors` picked from the pixels of `blob`, in sRGB, for an image whose file `written`
+/// ([`convert_image`]) holds those pixels converted from the profile `blob` embeds. `None` when the
+/// pixels keep their numbers.
+fn converted_colors(blob: &vectorcraft_doc::ImageBlob, written: &vectorcraft_doc::ImageBlob, colors: &[[u8; 3]]) -> Option<Vec<[u8; 3]>> {
+    use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, source_profile};
+
+    if blob.is_cmyk() || blob.bytes == written.bytes {
+        return None;
+    }
+    let read = |blob: &vectorcraft_doc::ImageBlob| {
+        let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::MAX_RASTER_ALLOC).ok().flatten()?;
+        Some((img.color().has_color(), icc))
+    };
+    let (color, icc) = read(blob)?;
+    let profile = source_profile(icc.as_deref(), color)?;
+    if read(written)?.1.is_some() {
+        return None;
+    }
+    let mut scratch = Scratch::default();
+    let shown = colors.iter().map(|&[r, g, b]| {
+        // A gray profile converts only grays.
+        if !color && (r != g || g != b) {
+            return Some([r, g, b]);
+        }
+        let mut px = [[r, g, b, 255]];
+        rgba_in_srgb(&mut px, &profile, !color, &mut scratch)?;
+        let [[r, g, b, _]] = px;
+        Some([r, g, b])
+    });
+    shown.collect()
 }
 
 /// The extension of the format embedded image `blob` is stored in (PNG for one Unembed doesn't
@@ -3404,10 +4979,10 @@ fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
 }
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own bytes when it is
-/// stored in that format, else converted.
-fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str) -> std::result::Result<Vec<u8>, String> {
+/// stored in that format, else converted ([`convert_image`]).
+fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
     let same = fileio::format(ext).is_some_and(|f| f.mime == blob.mime);
-    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext) }
+    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext, colorized) }
 }
 
 /// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
@@ -3456,7 +5031,8 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         Some(e) if !e.is_empty() => return Err(bad(C, format!("can't write .{e} images: use .png, .jpg, .gif, .webp, .tif or .bmp"))),
         _ => stored.to_string(),
     };
-    let bytes = unembed_bytes(blob, &ext).map_err(|e| bad(C, e))?;
+    let colorized = n.extras().colorize.is_some();
+    let bytes = unembed_bytes(blob, &ext, colorized).map_err(|e| bad(C, e))?;
     let Some(path) = path else {
         let name = n.display_name();
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
@@ -3467,9 +5043,33 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     let img = linked_image(&bytes, Some(&path))?;
     write_file(&path, &bytes)?;
     let link = link_info(&path, &bytes);
+    // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
+    // keeps its numbers.
+    let hidden = Document::color_mask_of(n).filter(|m| !m.colors.is_empty()).map(|m| {
+        let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+        let converted = if colorized { None } else { converted_colors(blob, &img.blob, &colors) };
+        converted.unwrap_or(colors)
+    });
     drop(doc);
-    s.edit("Unembed", |d, _| editing_brush_art(d, |d| install_with(d, &[id], Some(&link), img, Some(Preserve::Bounds), None, true)))?;
+    s.edit("Unembed", |d, _| {
+        editing_brush_art(d, |d| {
+            unembed_as(d, id, &link, img)?;
+            if let Some(colors) = hidden
+                && let Some(n) = d.stored_node_mut(id)
+            {
+                super::set_hidden_colors(n, colors);
+            }
+            Ok(())
+        })
+    })?;
     Ok(json!({ "id": id.0, "path": path }))
+}
+
+/// Embedded image `id` of `d` links to the file written for it (`link`), whose image is `img`.
+fn unembed_as(d: &mut Document, id: NodeId, link: &LinkInfo, img: RasterImage) -> Result<()> {
+    install_with(d, &[id], Some(link), img, Some(Preserve::Bounds), None, true)?;
+    note_new_links(d, id);
+    Ok(())
 }
 
 /// `links.unembed {ids?, folder}`: each embedded image of `ids` (`id` as `ids` of one; default: the
@@ -3515,7 +5115,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     let wrote = embedded.iter().try_for_each(|(id, name, blob)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
-        let bytes = unembed_bytes(blob, ext).map_err(|e| bad(C, e))?;
+        // Its own format, or PNG: both keep the numbers and the profile.
+        let bytes = unembed_bytes(blob, ext, true).map_err(|e| bad(C, e))?;
         let name = format!("{}.{ext}", unembed_stem(name));
         let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()))?;
         let path = write_numbered(&dir, &name, &bytes)?;
@@ -3534,11 +5135,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     }
     drop(doc);
     let done: Vec<Value> = reads.iter().map(|(id, (l, _))| json!({ "id": id.0, "path": l.path })).collect();
-    let edited = s.edit("Unembed", |d, _| {
-        editing_brush_art(d, |d| {
-            reads.into_iter().try_for_each(|(id, (link, img))| install_with(d, &[id], Some(&link), img, Some(Preserve::Bounds), None, true))
-        })
-    });
+    let edited =
+        s.edit("Unembed", |d, _| editing_brush_art(d, |d| reads.into_iter().try_for_each(|(id, (link, img))| unembed_as(d, id, &link, img))));
     if let Err(e) = edited {
         remove_written(&written);
         return Err(e);
@@ -3594,7 +5192,7 @@ fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
     use std::io::Write as _;
     let create = |to: &Path| {
         crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     match fileio::copy_new(Path::new(name), Path::new(dir), create, |_, _| false) {
         Ok(Some(fileio::Placed::Copied(to) | fileio::Placed::Kept(to))) => Ok(to.to_string_lossy().into_owned()),
@@ -3744,6 +5342,66 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 }
 
 impl Session {
+    /// What reads and converts the images `links.embed` with `p` embeds in the active document ahead
+    /// of the command, on any thread. `None` when Color Settings' policies change none of them, and
+    /// when the command would refuse `p`: it then runs at once.
+    pub fn prepare_embed(&self, p: &Value) -> Option<EmbedJob> {
+        let st = self.active()?;
+        let policies = fileio::ImagePolicies::of(&st.doc);
+        if policies.keep_all() {
+            return None;
+        }
+        let doc = with_brush_art(&st.doc);
+        let ids = embed_ids(st, &doc, p).ok()?;
+        let images: Vec<Group> = groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect();
+        if !images.iter().any(|g| previewing(&st.doc, &g.key) || st.doc.images.get(&g.key).is_some_and(|blob| policies.rewrites(blob))) {
+            return None;
+        }
+        // `names`: the names of the files, by path.
+        let mut names: BTreeMap<String, String> = images.iter().map(|g| (g.link.path.clone(), g.link.name().to_owned())).collect();
+        let name = match names.len() {
+            0 => return None,
+            1 => names.pop_first()?.1,
+            n => format!("{n} images"),
+        };
+        let links = EmbedLinks(ids.iter().filter_map(|id| Some((*id, link_given(&doc, *id)?))).collect());
+        let shown = EmbedShown::of(st, &doc, images);
+        Some(EmbedJob { ids, links, name, shown, policies })
+    }
+
+    /// The objects `links.embed` with `p` embeds in the active document as it is now. `None` when the
+    /// command would refuse `p`.
+    pub fn embed_targets(&self, p: &Value) -> Option<Vec<u64>> {
+        let st = self.active()?;
+        Some(ids_json(&embed_ids(st, &with_brush_art(&st.doc), p).ok()?))
+    }
+
+    /// The objects of `links` ([`EmbedJob::links`]) that the active document still links to the file
+    /// they were linked to when the job was made, also where Update Link found that file moved or
+    /// changed, or undo took such an update back. One relinked to a file at another path, or to the
+    /// same path after its file changed, is left out, also once it is relinked to the first file; it
+    /// counts again only when the relink is undone.
+    pub fn still_linked(&self, links: &EmbedLinks) -> Vec<u64> {
+        self.active().map_or_else(Vec::new, |st| ids_json(&links.left(&with_brush_art(&st.doc))))
+    }
+
+    /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor
+    /// converts again while the color settings are those they were made for. It reports the files the
+    /// job couldn't read missing, without looking for them again. `None` drops what was given and not
+    /// used.
+    pub fn hand_in_embed(&mut self, read: Option<EmbedRead>) {
+        self.embed_hand_off = read;
+    }
+
+    /// Checks the stored path used by Edit Original within the caller's file access scope.
+    pub fn edit_original_file_exists(&self, path: &str) -> bool {
+        let Some(st) = self.active() else { return false };
+        let roots = crate::file_access::current().or_else(|| st.opened_by.clone());
+        crate::file_access::confine(roots.as_ref(), || {
+            fileio::document_path(path, LinkBase::of(st).doc).is_ok() && fileio::read_file_head(path, 1).is_ok()
+        })
+    }
+
     /// List links for a desktop view using the worker’s DCS content checks.
     pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;
@@ -3878,6 +5536,51 @@ mod tests {
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
 
+    /// Unembed keeps an image's RGB profile in the formats that hold one, and writes the colors the
+    /// image shows, in sRGB, in the ones that don't.
+    #[test]
+    fn unembed_keeps_the_profile_or_the_colors_it_shows() {
+        use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+        use vectorcraft_color::cms;
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let numbers = [200u8, 40, 90, 255].repeat(64);
+        let img = Image::from_u8(8, 8, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc.clone()));
+        let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+        assert!(shown[0].abs_diff(numbers[0]) > 8 || shown[1].abs_diff(numbers[1]) > 8 || shown[2].abs_diff(numbers[2]) > 8, "{:?}", &shown[..4]);
+        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let written = |ext: &str| craft_image_codecs::decode(&convert_image(&source, ext, false).unwrap()).unwrap();
+        for ext in ["png", "tif", "webp", "jpg"] {
+            let out = written(ext);
+            assert_eq!(out.icc.as_deref(), Some(&icc[..]), "{ext}");
+            for (got, want) in out.to_rgba8().iter().zip(&numbers) {
+                assert!(got.abs_diff(*want) <= 4, "{ext}: {got} != {want}");
+            }
+        }
+        for ext in ["gif", "bmp"] {
+            let out = written(ext);
+            assert_eq!(out.icc, None, "{ext}");
+            for (got, want) in out.to_rgba8().iter().zip(&shown) {
+                assert!(got.abs_diff(*want) <= 4, "{ext}: {got} != {want}");
+            }
+        }
+    }
+
+    /// Unembed to BMP keeps the channels of the image it converts, and a colorized image keeps its
+    /// numbers, the tints of its paint.
+    #[test]
+    fn unembed_keeps_the_layout_and_a_colorized_images_numbers() {
+        use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+        use vectorcraft_color::cms;
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let img = Image::from_u8(8, 8, ChannelLayout::Rgb, [200u8, 40, 90].repeat(64)).unwrap().with_icc(Some(icc));
+        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let [converted, kept] =
+            [false, true].map(|colorized| craft_image_codecs::decode(&convert_image(&source, "bmp", colorized).unwrap()).unwrap());
+        assert_eq!(converted.layout(), ChannelLayout::Rgb);
+        assert!(converted.to_rgba8()[0].abs_diff(200) > 4, "{:?}", &converted.to_rgba8()[..4]);
+        assert_eq!(kept.to_rgba8()[..4], [200, 40, 90, 255]);
+    }
+
     #[test]
     fn link_times_are_trusted_only_after_the_settle_interval() {
         let _clock = test_clock::at(10_000);
@@ -3907,6 +5610,295 @@ mod tests {
     }
 
     #[test]
+    fn output_rechecks_a_read_failure_with_an_unchanged_stamp() {
+        let dir = Folder::new("output-temporary-read-failure");
+        let path = dir.file("outer.vectorcraft");
+        write(&path, b"placement bytes");
+        let ((), mut files) = OutputFiles::capture(|| {
+            watch_output_file(&path);
+            // Model a sharing violation while the file's metadata remains readable.
+            watch_output_read_failure(&path, super::super::place::document::MAX_FILE as u64);
+        });
+        std::fs::remove_file(&path).unwrap();
+        files.assume_current_stamps();
+        assert!(!files.changed(true), "a still-unreadable file does not invalidate the cache");
+        write(&path, b"placement bytes");
+        files.assume_current_stamps();
+        assert!(!files.changed(false));
+        assert!(files.changed(true), "the saved read failure is retried");
+    }
+
+    #[test]
+    fn output_does_not_retry_oversized_failed_reads() {
+        let dir = Folder::new("output-oversized-read-failure");
+        let path = dir.file("linked");
+        write(&path, b"linked artwork");
+        let ((), files) = OutputFiles::capture(|| {
+            watch_output_file(&path);
+            // Model a sharing violation using a small read limit.
+            watch_output_read_failure(&path, 4);
+        });
+        assert!(!files.changed(true), "unlocking an oversized candidate cannot make it usable");
+        write(&path, b"art");
+        assert!(files.changed(true), "shrinking the file makes it eligible for preparation again");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_checks_plate_contents_even_with_unchanged_metadata() {
+        let dir = Folder::new("output-plate-content");
+        let path = dir.file("black.eps");
+        write(&path, b"old artwork");
+        let ((), mut files) = OutputFiles::capture(|| {
+            watch_output_file(&path);
+            watch_output_hash(&path, 11, || hash_bytes(b"old artwork"));
+        });
+        assert!(!files.changed(true));
+        write(&path, b"new artwork");
+        // Exercise the Windows case even on a filesystem that changes its inode timestamp.
+        files.stamps.insert(path.clone(), output_file_stamp(&path));
+        assert!(!files.changed(false));
+        assert!(files.changed(true), "forced verification sees the changed plate");
+        write(&path, b"old artwork");
+        files.stamps.insert(path.clone(), output_file_stamp(&path));
+        assert!(!files.changed(true), "restoring the old plate is not a content change");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_checks_recovered_main_files_even_with_unchanged_metadata() {
+        use crate::tests::links::{open, place, save, session};
+
+        let dir = Folder::new("output-recovered-file-content");
+        let card = dir.file("card.vectorcraft");
+        let photo = dir.file("photo.png");
+        let job = dir.file("job.vectorcraft");
+        let pixels = png(600, 300, RED);
+        write(&photo, &pixels);
+        let mut s = session();
+        place(&mut s, &photo);
+        save(&mut s, &card);
+        let card_bytes = std::fs::read(&card).unwrap();
+        let mut s = session();
+        place(&mut s, &card);
+        save(&mut s, &job);
+        std::fs::remove_file(&card).unwrap();
+        std::fs::remove_file(&photo).unwrap();
+        open(&mut s, &job);
+        write(&card, &card_bytes);
+        write(&photo, &pixels);
+
+        let st = s.doc().unwrap();
+        let (_, mut files) = OutputFiles::capture(|| super::super::place::document::full_print_documents(&st.doc, &st.doc, LinkBase::of(st)));
+        assert!(!files.changed(true), "the prepared artwork still matches its sources");
+        let mut missed = vec![];
+        for (path, bytes) in [(&photo, &pixels), (&card, &card_bytes)] {
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            write(path, &changed);
+            // Windows can keep the same timestamps after a same-size rewrite.
+            files.stamps.insert(path.clone(), output_file_stamp(path));
+            assert!(!files.changed(false), "polling only checks metadata");
+            if !files.changed(true) {
+                missed.push(path);
+            }
+            write(path, bytes);
+            files.stamps.insert(path.clone(), output_file_stamp(path));
+            assert!(!files.changed(true), "restoring the original bytes makes the preview valid");
+        }
+        std::fs::remove_file(&photo).unwrap();
+        files.stamps.insert(photo.clone(), None);
+        assert!(missed.is_empty() && files.changed(true), "missed rewrites: {missed:?}; a failed read must also invalidate the preview");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_checks_rejected_placement_copies_for_same_metadata_repairs() {
+        use crate::tests::links::{place, save, session};
+
+        let dir = Folder::new("output-rejected-placement-copy");
+        let card = dir.file("primary/card.vectorcraft");
+        let copy = dir.file("backup/card.vectorcraft");
+        let photo = dir.file("primary/photo.png");
+        let pixels = png(600, 300, RED);
+        write(&photo, &pixels);
+        let mut source = session();
+        place(&mut source, &photo);
+        save(&mut source, &card);
+        let original = std::fs::read(&card).unwrap();
+        write(&copy, &original);
+        std::fs::remove_file(&photo).unwrap();
+        write(&dir.file("backup/photo.png"), &pixels);
+
+        let mut job = session();
+        job.execute("file.place", &json!({"path": card, "at": [200, 150]})).unwrap();
+        let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+        job.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+        let duplicate = job.execute("file.place", &json!({"path": copy, "at": [200, 150]})).unwrap();
+        let duplicate = NodeId(duplicate["ids"][0].as_u64().unwrap());
+        job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+        let mut rejected = original.clone();
+        rejected[0] ^= 1;
+        write(&copy, &rejected);
+
+        let warning = "linked image output as its preview";
+        let print = |job: &mut Session| job.execute("file.print", &json!({})).unwrap()["warnings"].to_string();
+        assert!(print(&mut job).contains(warning), "the rejected copy cannot supply the nested image");
+        let (_, mut files) = OutputFiles::capture(|| {
+            let st = job.doc().unwrap();
+            drop(super::super::place::document::full_print_documents(&st.doc, &st.doc, LinkBase::of(st)));
+        });
+        let node = job.doc().unwrap().doc.node(duplicate).unwrap();
+        let NodeKind::PlacedDocument(placement) = &node.kind else { panic!("expected the copied placement") };
+        let (rejected, mut callback_files) = OutputFiles::capture(|| super::super::place::document::read_file_again(placement));
+        assert!(rejected.is_none(), "the reader also rejects the changed main file");
+        assert!(!files.changed(true), "the rejected bytes still match the preview dependency");
+        write(&copy, &original);
+        files.stamps.insert(copy.clone(), output_file_stamp(&copy));
+        assert!(!files.changed(false), "the repaired copy kept the tracked metadata");
+        assert!(!print(&mut job).contains(warning), "the repaired copy supplies the nested image");
+        assert!(files.changed(true), "submission must see the same-metadata repair");
+        callback_files.stamps.insert(copy.clone(), output_file_stamp(&copy));
+        assert!(!callback_files.changed(false) && callback_files.changed(true), "the direct reader must also track a same-metadata repair");
+    }
+
+    #[test]
+    fn svg_href_reuses_read_results_even_when_decoding_fails() {
+        let dir = Folder::new("svg-href-read-result");
+        let path = dir.file("photo.png");
+        let link = LinkInfo::new(path.clone());
+        let bytes = b"not a readable image format";
+        write(&path, bytes);
+        let mut cache = OutputImageCache::new();
+        cache.svg_reads = Some(BTreeMap::new());
+        assert!(cache.cached(&mut found_at(path.clone()).unwrap()).is_none());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut cache), Some((path.clone(), hash_bytes(bytes))));
+
+        let mut fresh = OutputImageCache::new();
+        fresh.svg_reads = Some(BTreeMap::new());
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut fresh), None);
+        write(&path, bytes);
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut fresh), None, "a failed read is also reused during the pass");
+
+        let checks = SvgLinkChecks::default();
+        let mut next_export = OutputImageCache::for_art(OutputArt::AllWithReadableLinks(&checks));
+        assert_eq!(readable_svg_href(&link, LinkBase::default(), &mut next_export), Some((path, hash_bytes(bytes))));
+    }
+
+    #[test]
+    fn output_groups_reuse_a_decoded_candidate_but_verify_their_own_keys() {
+        let dir = Folder::new("shared-output-candidate");
+        let path = dir.file("photo.png");
+        write(&path, &png(40, 20, RED));
+        let mut cache = OutputImageCache::new();
+        let file = || found_at(path.clone()).unwrap();
+        let first = cache.cached(&mut file()).unwrap();
+        let link = LinkInfo::new(path.clone());
+        assert!(read_output_image("wrong-key", &link, file(), None, OutputImageCheck::Alternate, &mut cache).is_none());
+        let key = first.image.blob.content_key();
+        let found = read_output_image(&key, &link, file(), None, OutputImageCheck::Alternate, &mut cache).unwrap();
+        assert_eq!(found.image.blob.content_key(), key);
+        assert!(Arc::ptr_eq(&first, &cache.cached(&mut file()).unwrap()));
+    }
+
+    /// A file found away from its stored path is the source when its bytes hash as the link's do,
+    /// though its pixels were stored under another key; one with other bytes isn't.
+    #[test]
+    fn output_takes_an_alternate_file_with_the_links_hash() {
+        let dir = Folder::new("output-alternate-hash");
+        let path = dir.file("photo.png");
+        let bytes = png(40, 20, RED);
+        write(&path, &bytes);
+        let mut cache = OutputImageCache::new();
+        let mut read = |hash: String| {
+            let link = LinkInfo { hash: Some(hash), ..LinkInfo::new(path.clone()) };
+            read_output_image("img0123456789abcdef", &link, found_at(path.clone()).unwrap(), None, OutputImageCheck::Alternate, &mut cache)
+        };
+        assert_eq!(read(hash_bytes(&bytes)).unwrap().image.key, "img0123456789abcdef");
+        assert!(read(hash_bytes(b"another file")).is_none());
+    }
+
+    /// An image key that no test file's pixels have, as one stored under an older conversion.
+    const OLD_KEY: &str = "img0123456789abcdef";
+
+    /// A document of linked images that share [`OLD_KEY`] and a 4 × 2 preview: one of the file at each
+    /// path in `dir`, recording the hash of the bytes given with it. The last one is searched first.
+    fn linked_under_old_key(dir: &Folder, links: &[(&str, &[u8])]) -> Document {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.default_layer();
+        let preview = Arc::new(png(4, 2, RED));
+        d.images.insert(OLD_KEY.into(), ImageBlob { proxy: Some(preview.clone()), bytes: preview, ..ImageBlob::png(vec![]) });
+        for (name, bytes) in links {
+            let link = LinkInfo { hash: Some(hash_bytes(bytes)), ..LinkInfo::new(dir.file(name)) };
+            let im = ImageObject {
+                key: OLD_KEY.into(),
+                width: 40,
+                height: 20,
+                xf: Affine::IDENTITY,
+                link: Some(link),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = d.alloc_id();
+            d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        }
+        d
+    }
+
+    /// A DCS file in place is verified against its own link's hash for an SVG href, though it can't
+    /// stand for the other link that shares its key.
+    #[test]
+    fn a_shared_key_does_not_count_against_the_svg_href_of_a_dcs_file() {
+        let dir = Folder::new("svg-shared-key");
+        let bytes = crate::tests::dcs::two_plates();
+        let path = dir.file("two.eps");
+        write(&path, &bytes);
+        let d = linked_under_old_key(&dir, &[("two.eps", &bytes), ("missing.eps", b"another file")]);
+        let checks = SvgLinkChecks::default();
+        let art = OutputArt::AllWithReadableLinks(&checks);
+        let mut cache = OutputImageCache::for_art(art);
+        let base = dir.file("art.vectorcraft");
+        let (out, _) = output_linked_images_with_cache(&d, &d, LinkBase::file(Some(&base)), false, art, OutputSearch::All, &mut cache);
+        assert!(out.images[OLD_KEY].is_proxy(), "the two links record different files");
+        let checked = cache.svg_plate_checks.iter().find(|((_, (href, ..)), _)| *href == path).map(|(_, verified)| *verified);
+        assert_eq!(checked, Some(true));
+    }
+
+    /// Links that share an image key stored under an older conversion take a moved file only when all
+    /// of them record its bytes, those of the exported art and not of the rest of the document. When
+    /// they record different files, one can't stand for the other, and they keep the preview, with a
+    /// warning. A link whose own file is where it was keeps its path.
+    #[test]
+    fn output_takes_a_moved_file_only_when_every_link_of_its_key_records_it() {
+        let dir = Folder::new("output-shared-key");
+        let (one, two) = (png(40, 20, RED), png(40, 20, [0, 0, 255]));
+        write(&dir.file("one.png"), &one);
+        write(&dir.file("two.png"), &two);
+        let base = dir.file("art.vectorcraft");
+        let linked = |links: &[(&str, &[u8])]| linked_under_old_key(&dir, links);
+        let output = |d: &Document, sources: &Document| {
+            let (out, warnings) = full_linked_images(d, sources, LinkBase::file(Some(&base)));
+            let mut paths = vec![];
+            out.visit_images(|_, im| paths.extend(im.link.as_ref().map(|link| link.path.clone())));
+            paths.sort();
+            (out.images[OLD_KEY].bytes.to_vec(), warnings.len(), paths)
+        };
+        let same = linked(&[("moved/one.png", &one), ("moved/two.png", &one)]);
+        let (bytes, warnings, _) = output(&same, &same);
+        assert!(bytes == one && warnings == 0, "both record the file that is found");
+        let mixed = linked(&[("moved/one.png", &one), ("moved/two.png", &two)]);
+        let (bytes, warnings, _) = output(&mixed, &mixed);
+        assert!(bytes == png(4, 2, RED) && warnings == 1, "they record different files");
+        let in_place = linked(&[("one.png", &one), ("two.png", &two)]);
+        let (_, warnings, paths) = output(&in_place, &in_place);
+        assert_eq!((warnings, paths), (0, vec![dir.file("one.png"), dir.file("two.png")]), "each keeps its own path");
+        std::fs::remove_file(dir.file("two.png")).unwrap();
+        let (bytes, warnings, _) = output(&linked(&[("moved/two.png", &two)]), &mixed);
+        assert!(bytes == png(4, 2, RED) && warnings == 1, "the file of a link that isn't exported");
+    }
+
+    #[test]
     fn groups_of_one_file_share_one_decoded_image() {
         let dir = Folder::new("shared-read");
         let path = dir.file("pic.png");
@@ -3919,6 +5911,25 @@ mod tests {
         write(&path, &png(40, 20, [1, 2, 3]));
         let c = read();
         assert!(!Arc::ptr_eq(&a.blob.bytes, &c.blob.bytes));
+    }
+
+    #[test]
+    fn renamed_dcs_preview_verifies_the_final_plates_after_another_rename() {
+        let mut original = super::super::place::dcs::raster(&crate::tests::dcs::two_plates(), None).unwrap().blob;
+        original.proxy = Some(Arc::new(png(1, 1, RED)));
+        let mut link = LinkInfo::new("pic.eps");
+        let ink = "PANTONE 185 C";
+        link.plate_names.insert(ink.into(), "Ink 2".into());
+        let first = apply_plate_names(original.clone(), &link).unwrap();
+        let stored = linked_image_key(first.content_key(), &link);
+        let twice = rename_image_plates(&first, &BTreeMap::from([("Ink 2".into(), "Ink 3".into())])).unwrap().unwrap();
+        let preview = twice.proxy.as_ref().unwrap().as_slice();
+
+        link.plate_names.insert(ink.into(), "Ink 3".into());
+        let candidate = apply_plate_names(original.clone(), &link).unwrap();
+        assert!(matches_output_image(&stored, &link, &original, &candidate, Some(preview)));
+        link.plate_names.insert(ink.into(), "Ink 2".into());
+        assert!(!matches_output_image(&stored, &link, &original, &first, Some(preview)));
     }
 
     /// Many objects of one file and content that each keep a relative path of their own make one
@@ -3978,8 +5989,9 @@ mod tests {
         ] {
             assert_eq!(unembed_stem(name), stem, "{name:?}");
         }
-        let long = unembed_stem(&"é".repeat(200));
-        assert!(long.len() <= 150 && long.chars().all(|c| c == 'é'), "{}", long.len());
+        let accents = "é".repeat(200);
+        assert_eq!(unembed_stem(&accents), "é".repeat(75));
+        assert_eq!(unembed_stem(&format!("a{accents}")), format!("a{}", "é".repeat(74)));
     }
 
     /// A clipping path mapped through a distorted image's corners keeps the points that lie on or

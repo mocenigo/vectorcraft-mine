@@ -173,6 +173,7 @@ fn a_graphic_is_shaded_with_the_surface() {
         shades.iter().sum::<f32>() / shades.len() as f32
     };
     assert!(mean(true) > mean(false) + 0.05, "{} {}", mean(true), mean(false));
+    assert!(all.len() >= 2, "a bar on each side");
     assert!(all.iter().all(|(_, s)| s.iter().all(|r| *r < 0.999)));
 }
 
@@ -434,7 +435,9 @@ fn a_full_turn_draws_a_graphic_on_either_side_of_the_cut_at_the_back() {
     // the viewer, a graphic just inside either end is drawn.
     for x in [155.0, -155.0] {
         let n = revolved(&CYLINDER, json!({"rotationY": 180.0, "graphics": [{"symbol": "Thin", "x": x}]}));
-        assert!(!parts(&revolve_art_in(Some(&d), &n).unwrap(), false).is_empty(), "x {x}");
+        // Half a turn about the axis at x 0 puts a point `x` along the side at -50 sin(x / 50).
+        let drawn = reach(&parts(&revolve_art_in(Some(&d), &n).unwrap(), false));
+        assert!(near(drawn.center().x, -50.0 * (x / 50.0f64).sin(), 0.15), "x {x}: {drawn:?}");
     }
 }
 
@@ -521,7 +524,7 @@ fn the_copies_of_a_graphics_paint_have_a_budget_of_their_own() {
     let faces = vectorcraft_three_d::revolve(path, path.bounds().unwrap(), options_of(REVOLVE, &p)).unwrap();
     let parts_of = |symbol: &str, copies: &mut usize| {
         let graphics = crate::solids::mapped_graphics(&json!({"graphics": [{"symbol": symbol}]}));
-        crate::solids::graphics::surface_parts(Some(&d), NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), copies)
+        graphics::surface_parts(&mut SymbolArt::new(Some(&d)), NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), copies)
             .map(|p| p.concat().len())
     };
     // Each opaque part copies the paint into its fill and its seam stroke; a part with

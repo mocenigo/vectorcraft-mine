@@ -30,6 +30,13 @@
 //!   opacity); **brushed strokes** as their brush art. Both re-import as filled paths.
 //! * **Multiple fills/strokes** (or per-fill/stroke blend modes) are written as a `<g>` holding one
 //!   `<path>` per appearance item, in paint order.
+//! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
+//!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
+//!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
+//!   under characters with solid fills is the text's stroke too, with `paint-order="stroke"`. They
+//!   open as the characters' paint, but for a stroke under the fill, which opens as the object's
+//!   own. Other fills and strokes, those of type that a reader would set differently and all of
+//!   them in SVG Tiny 1.2 are written on the glyph outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of
@@ -66,16 +73,22 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
+//!   becomes white art. A group our export marked as a knockout group is one again, without the
+//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
+//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
+//! * A path with neither fill nor stroke is left out, unless it is an open path that Don't Fill Open
+//!   Paths left unpainted in our export (it has a `data-vc-unpainted` attribute). One that a `<use>`
+//!   shows, such as a symbol's, is left out as well.
 //! * `<pattern>` becomes a pattern swatch (its content clipped to the tile) painted with the
 //!   pattern's placement.
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
 //!   differently (inherited paint, a viewport that cuts it) or that the canvas would paint
 //!   differently (see the export's symbol rules) becomes plain art, as do `<use>`s of other
-//!   elements.
+//!   elements. Symbols nothing uses are left out (those with art are reported in a warning).
 //! * A `<g id>` layer (top-level, or inside one) that isn't displayed (`display: none`) comes back
 //!   as a hidden layer; other undisplayed objects as hidden objects, unless a `<use>` refers to
 //!   them.
@@ -83,6 +96,8 @@
 //!   running once along the vector.
 //! * `<image>` files are read through [`ImportOptions`]: rasters stay linked, SVG files (and SVG
 //!   `data:` URLs) become art (without their text), missing ones a placeholder keeping the link.
+//! * `<foreignObject>` content (HTML) is left out, with a warning when a browser would show it and
+//!   the file has no other art for it.
 //! * Text lines after the first start at the first line's x; absolute positions inside type on a
 //!   path are ignored; vertical text sets every glyph sideways.
 //! * A `<text>` in a `<clipPath>`, or a `<use>` there that shows one, clips by its glyph outlines.
@@ -109,8 +124,13 @@ mod entities;
 mod export;
 mod glyph;
 mod import;
+mod path_data;
+pub mod source;
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+const EXPLICIT_ID: &str = "data-vc-explicit-id";
+
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
+pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +150,8 @@ pub enum Styling {
     /// `style="&st1;"`, each distinct declaration block an XML entity declared in the DOCTYPE.
     #[serde(rename = "entities")]
     StyleEntities,
-    /// `class="cls-1"` with a `<style>` element in `<defs>`.
+    /// `class="cls-1"` with a `<style>` element in `<defs>`. The fill, stroke, opacity and
+    /// `display` are written as attributes too, for readers that skip `<style>`.
     #[serde(rename = "css")]
     InternalCss,
 }
@@ -247,9 +268,19 @@ pub enum Profile {
     /// or `<symbol>`s and no embedded fonts. Raster effects and opacity masks are left out,
     /// knockout groups written as plain groups, symbol instances as their own art and strokes
     /// aligned outside clipped by the area outside the shape. Clip paths, patterns and type on a
-    /// path are written as in SVG 1.1.
+    /// path, which SVG Tiny 1.2 does not define, are written as in SVG 1.1 with a warning each.
     #[serde(rename = "tiny12", alias = "tiny1.2")]
     Tiny12,
+}
+
+/// Tells whether a font's whole file may go into the SVG ([`ExportOptions::may_embed_whole`]).
+#[derive(Clone, Copy, Debug)]
+pub struct WholeFontCheck(pub fn(&vectorcraft_text::FontFace) -> bool);
+
+impl PartialEq for WholeFontCheck {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
 }
 
 /// SVG export options (SVG Options). Deserializes from camelCase JSON with every field optional;
@@ -261,10 +292,19 @@ pub enum Profile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportOptions {
+    /// Native object ids used to reconcile edits from the live SVG source panel.
+    #[serde(skip)]
+    pub editor_markers: bool,
     /// Artboard index to export (sets the viewBox); `None` = the bounds of all art. Callers pick
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
     pub artboard: Option<usize>,
+    /// The bounds of all art for a file without an artboard, as the caller measures what the art
+    /// draws. `None` measures the art by its paths and plain strokes ([`Document::art_bounds`]),
+    /// without brush art or effects written as filters. Callers set it with `artboard`, so it is not
+    /// deserialized either.
+    #[serde(skip)]
+    pub art_bounds: Option<craft_geom::Rect>,
     /// The file is the one artboard `artboard` names, exported on its own (Export As with Use
     /// Artboards, Export for Screens, Asset Export, an `artboard`/`range` param): its `<title>` is
     /// the artboard's name, else (unnamed) the document's title (#3544). Off, the file stands for
@@ -315,8 +355,17 @@ pub struct ExportOptions {
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile.
+    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
+    /// carries is written as outlines, with a warning, unless the font is embedded here with every
+    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
+    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
+    /// outlines, with a warning, too.
     pub embed_fonts: bool,
+    /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
+    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
+    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
+    #[serde(skip)]
+    pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable
     /// Library reads. Opening the SVG reads them back.
@@ -326,7 +375,9 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
+            editor_markers: false,
             artboard: Some(0),
+            art_bounds: None,
             artboard_title: false,
             styling: Styling::PresentationAttributes,
             decimals: 3,
@@ -343,6 +394,7 @@ impl Default for ExportOptions {
             encoding: Encoding::Utf8,
             profile: Profile::Svg11,
             embed_fonts: false,
+            may_embed_whole: None,
             variable_data: false,
         }
     }
@@ -423,6 +475,10 @@ pub enum SvgError {
     /// Its elements nest (references followed) deeper than the reader goes.
     #[error("the SVG's elements are nested more than {0} deep")]
     TooDeep(usize),
+    /// What it draws uses a pattern, mask, clip path or filter that uses itself through others, or
+    /// markers that use each other and nest too deep.
+    #[error("the SVG's patterns, masks, clip paths, filters or markers use each other in a circle")]
+    EndlessLinks,
     /// SVGZ data unpacks to more than the reader takes (a guard against decompression bombs).
     #[error("SVG parse error: {0}")]
     TooBig(String),
@@ -463,9 +519,36 @@ pub fn export_with_report(doc: &Document, opts: &ExportOptions) -> (String, Vec<
 /// Export a document as SVG plus the image files it links to. `native`: the document in the
 /// native format, embedded when [`ExportOptions::preserve_editing`] is on.
 pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    export_full_observing_image_sources(doc, opts, native, None)
+}
+
+pub use export::{ImageSource, ImageSourceObserver};
+
+/// A callback receiving an emitted image's key and original pixel blob.
+pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
+
+/// Export SVG with a callback for image objects whose stored pixels the writer uses.
+pub fn export_full_observing_images(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+    let Some(observe) = observe else { return export_full_observing_image_sources(doc, opts, native, None) };
+    let pixels = |_: &Document, key: &str, source: ImageSource<'_>| {
+        if let ImageSource::Pixels(blob) = source {
+            observe(key, blob);
+        }
+    };
+    export_full_observing_image_sources(doc, opts, native, Some(&pixels))
+}
+
+/// Export SVG with a callback for emitted image objects. The callback sees their external href
+/// or their stored pixels before conversion or sidecar deduplication.
+pub fn export_full_observing_image_sources(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    export::export(doc, opts, native)
+    export::export(doc, opts, native, observe)
 }
 
 /// The XML namespace of the editing data [`ExportOptions::preserve_editing`] embeds.
@@ -624,7 +707,7 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.
-    vectorcraft_doc::depth::with_deep_stack(|| import::import(svg, opts, max_nodes))
+    vectorcraft_text::with_deep_stack(|| import::import(svg, opts, max_nodes))
 }
 
 /// [`import_with`], also returning the object made of each element whose id `ids` lists (the
@@ -650,7 +733,40 @@ pub fn import_finding_with_sizing(
     ids: &std::collections::HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, Found), SvgError> {
-    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+    import_noting_placeholders(svg, opts, ids, sizing).map(|r| (r.document, r.warnings, r.found))
+}
+
+/// [`import_finding_with_sizing`], also returning the placeholders the document shows for linked
+/// images that weren't read, so a caller that reads their files itself can take their warnings back.
+pub fn import_noting_placeholders(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
+    vectorcraft_text::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+}
+
+/// What [`import_noting_placeholders`] makes of an SVG.
+#[derive(Debug)]
+pub struct Imported {
+    /// The document the SVG holds.
+    pub document: Document,
+    /// Notes about unsupported or approximated features, those of `placeholders` included.
+    pub warnings: Vec<String>,
+    /// The objects made of the elements looked for.
+    pub found: Found,
+    /// The placeholders the document shows, one for each href that names an unread file.
+    pub placeholders: Vec<LinkPlaceholder>,
+}
+
+/// A placeholder an imported document shows for a linked image that wasn't read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPlaceholder {
+    /// The key of the placeholder in [`Document::images`]. Hrefs that name one file share it.
+    pub key: String,
+    /// Its warning, as [`Imported::warnings`] has it.
+    pub warning: String,
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.

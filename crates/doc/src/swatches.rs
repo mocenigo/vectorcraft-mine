@@ -146,8 +146,8 @@ impl Document {
     /// Visit every color that can link to a swatch (solid paints and gradient stops of fills,
     /// strokes and text runs, and the gradient mesh points that do link to one) in the art (opacity masks included), symbol definitions, graph
     /// designs, pattern tiles and the tile that pattern editing's Cancel puts back, graphic styles,
-    /// character styles' fill and stroke and the swatches themselves (tint swatches, gradient
-    /// swatches' stops).
+    /// character styles' fill and stroke, those paragraph styles give their characters, and the
+    /// swatches themselves (tint swatches, gradient swatches' stops).
     /// `f(colour, link, tint)` may change them and returns true when it did
     /// ([`Paint::map_links`]). Only nodes holding a changed paint (and the paths to them) are
     /// copied. Returns the number of changed paints.
@@ -161,10 +161,19 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(w.paint.map_links(f));
         }
-        let mut g = relink(f);
-        for def in &mut self.char_styles {
+        n + self.map_style_paints(&mut relink(f))
+    }
+
+    /// Apply `f` to the fill and stroke of the character styles, and to those the paragraph styles
+    /// give their characters. Returns the number of changed paints.
+    fn map_style_paints(&mut self, f: &mut PaintFn) -> usize {
+        let mut n = 0;
+        // Paragraph styles without character attributes stay shared with other copies.
+        let held = self.para_styles.iter().any(|s| !s.char_attrs.is_empty());
+        let paras: &mut [crate::TextStyleDef] = if held { &mut self.para_styles } else { &mut [] };
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(paras.iter_mut().map(|s| &mut s.char_attrs)) {
             for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, &mut g));
+                n += usize::from(map_style_paint(attrs, key, f));
             }
         }
         n
@@ -173,8 +182,8 @@ impl Document {
     /// Visit every paint in the places [`Document::map_solid_paints`] visits (fills, strokes, text
     /// runs, image colorize paints, dynamic symbol instances' own paints and graphs' stored series and
     /// label paints in the art, opacity masks included, symbol definitions, graph designs, pattern tiles and the tile that pattern
-    /// editing's Cancel puts back; graphic styles; the swatches; character styles' fill and
-    /// stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
+    /// editing's Cancel puts back; graphic styles; the swatches; character and paragraph styles'
+    /// fill and stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
     /// solid paint. `f(paint)` gives the paint to put in its place (a mesh point takes a solid one
     /// only), or `None` to keep it. Only nodes holding a changed paint (and the paths to them) are copied. Returns the number
     /// of changed paints.
@@ -188,12 +197,7 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(replace_paint(&mut w.paint, f));
         }
-        for def in &mut self.char_styles {
-            for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, f));
-            }
-        }
-        n
+        n + self.map_style_paints(f)
     }
 
     /// [`Document::map_paints`] limited to the node trees: the art, symbol definitions, graph
@@ -238,24 +242,27 @@ impl Document {
     /// tiles and graphic styles (fills, strokes and text runs), and the colour of every
     /// gradient-mesh point as a solid paint. A graph's default black legend fill is left out.
     pub fn visit_paints(&self, f: &mut dyn FnMut(&Paint)) {
-        let mut tree = |n: &Node| {
-            walk_with_masks(n, &mut |m| {
-                node_paints(m).chain(override_paints(m)).for_each(&mut *f);
-                let default_legend = default_legend_fill(m);
-                graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
-                if let NodeKind::Mesh(mesh) = &m.kind {
-                    mesh.points.iter().for_each(|p| f(&p.paint()));
-                }
-            })
-        };
         self.layers
             .iter()
             .chain(self.symbols.iter().map(|s| &s.art))
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| &p.art))
-            .for_each(|n| tree(n));
+            .for_each(|n| visit_node_paints(n, f));
         self.graphic_styles.iter().flat_map(|gs| &gs.appearance.items).for_each(|it| f(item_paint(it)));
     }
+}
+
+/// [`Document::visit_paints`] for art a document keeps outside its trees, such as the art of a
+/// brush: every paint of `n` and its subtree (opacity masks included).
+pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
+    walk_with_masks(n, &mut |m| {
+        node_paints(m).chain(override_paints(m)).for_each(&mut *f);
+        let default_legend = default_legend_fill(m);
+        graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
+        if let NodeKind::Mesh(mesh) = &m.kind {
+            mesh.points.iter().for_each(|p| f(&p.paint()));
+        }
+    });
 }
 
 /// The default name of a solid swatch: its values in its own colour model ("C=10 M=20 Y=30 K=0",
@@ -427,8 +434,8 @@ fn item_paint_mut(it: &mut AppearanceItem) -> &mut Paint {
     }
 }
 
-/// The paints a node holds itself (not its children): appearance items, then text runs, then type's
-/// type path fills and strokes, then an image's colorize paint.
+/// A node's own paints, in order: appearance items, text runs, type path fills and strokes,
+/// image colorize paint, and generated Repeater color.
 pub fn node_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     let (runs, type_path) = match &n.kind {
         NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
@@ -441,6 +448,7 @@ pub fn node_paints(n: &Node) -> impl Iterator<Item = &Paint> {
         .chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
         .chain(type_path.iter().map(item_paint))
         .chain(n.extras().colorize.as_deref())
+        .chain(n.extras().repeater_color.as_deref())
 }
 
 /// The paints a dynamic symbol instance keeps for objects of its art
@@ -493,7 +501,10 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
         }
         _ => (&mut [][..], &mut [][..]),
     };
-    let colorize = n.extras.0.as_deref_mut().and_then(|e| e.colorize.as_deref_mut());
+    let (colorize, repeater) = match n.extras.0.as_deref_mut() {
+        Some(e) => (e.colorize.as_deref_mut(), e.repeater_color.as_deref_mut()),
+        None => (None, None),
+    };
     n.appearance
         .items
         .iter_mut()
@@ -501,6 +512,7 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
         .chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]))
         .chain(type_path.iter_mut().map(item_paint_mut))
         .chain(colorize)
+        .chain(repeater)
 }
 
 /// `n` with `f` applied to its subtree's paints, or `None` when nothing changed (then nothing was
@@ -610,6 +622,11 @@ pub fn walk_with_masks<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
 /// the nodes holding a changed paint are copied. Returns the number of changed paints.
 pub fn map_node_solid_paints(n: &mut Node, f: &mut LinkFn) -> usize {
     map_node_paints(n, &mut relink(f))
+}
+
+/// [`map_node_solid_paints`] for a shared node, which stays shared when no paint changes.
+pub fn map_shared_solid_paints(n: &mut Arc<Node>, f: &mut LinkFn) -> usize {
+    map_tree(n, &mut relink(f))
 }
 
 /// [`Document::map_paints`] for art a document keeps outside its trees, such as the art of a brush:
@@ -844,6 +861,7 @@ mod tests {
         assert_eq!(g.label_styles.ring_rows.unwrap().paint.stroke, Some(linked(blue, "Brand")));
         let mut cleared = |p: &Paint| (*p == linked(blue, "Brand")).then_some(Paint::None);
         assert_eq!(d.map_paints(&mut cleared), 7, "the fill and the graph's six");
+        assert_eq!(graph_paints(d.node(a).unwrap()).count(), 7, "the graph's six and the legend's stroke");
         assert!(graph_paints(d.node(a).unwrap()).all(Paint::is_none));
     }
 

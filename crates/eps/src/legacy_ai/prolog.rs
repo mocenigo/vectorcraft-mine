@@ -1,22 +1,28 @@
+use super::writer::Font;
 use super::{Write, latin};
 
 /// The setup's fonts (§3.1, §3.3): `%%IncludeFont` for each, the encoding strings are in (`TE`),
 /// and each font re-encoded to it as `_name` (`TZ`; a TrueType font takes the encoding as its own,
-/// not the standard one, as the specification says of fonts that aren't Type 1).
-pub(super) fn fonts(s: &mut String, fonts: &[(String, bool)]) {
+/// not the standard one, as the specification says of fonts that aren't Type 1). A font in its
+/// Japanese form has the encoding its name ends in: its `TZ` has no encoding pairs, direction 0
+/// (horizontal), script 1 (Japanese) and `useDefault` 0.
+pub(super) fn fonts(s: &mut String, fonts: &[Font]) {
     if fonts.is_empty() {
         return;
     }
-    for (name, _) in fonts {
+    for Font { name, .. } in fonts {
         let _ = writeln!(s, "%%IncludeFont: {name}");
     }
     let te = latin::te();
     s.push_str(&te);
     // The encoding pairs, without `[` and `TE`.
     let pairs = te.trim_start_matches('[').trim_end().trim_end_matches("TE").trim_end();
-    for (name, truetype) in fonts {
+    for Font { name, truetype, japanese } in fonts {
         let _ = writeln!(s, "%AI3_BeginEncoding: _{name} {name}");
-        if *truetype {
+        if *japanese {
+            let kind = if *truetype { "TrueType" } else { "AdobeType" };
+            let _ = writeln!(s, "[/_{name}/{name} 0 1 0 TZ\n%AI3_EndEncoding {kind}");
+        } else if *truetype {
             let _ = writeln!(s, "[{pairs}\n/_{name}/{name} 0 0 0 TZ\n%AI3_EndEncoding TrueType");
         } else {
             let _ = writeln!(s, "[/_{name}/{name} 0 0 1 TZ\n%AI3_EndEncoding AdobeType");
@@ -40,7 +46,7 @@ pub(crate) const PROCSET: &str = "VectorCraft_Legacy 1 0";
 /// stop's), and type marks nothing: apps that read the format draw both. The page trailer's
 /// `annotatepage` (§3, Script Setup: `gsave annotatepage grestore showpage`) marks nothing.
 pub(super) const PROLOG: &str = "%%BeginResource: procset VectorCraft_Legacy 1 0
-/VCLegacy 96 dict def
+/VCLegacy 128 dict def
 VCLegacy begin
 /bd {bind def} bind def
 % State: the fill and stroke colours (procedures that set them), their overprints, the fill rule,
@@ -71,8 +77,8 @@ VCLegacy begin
 /H {} bd /h {closepath} bd /W {/_w true def} bd
 /A {pop} bd
 /* {pop _g {newpath /_g false def} {/_g true def} ifelse} bd
-% Colours (5.4): fill and stroke colours, overprints; a custom colour as its CMYK equivalent at
-% its tint (tint 0 is the full colour).
+% Colours (5.4): fill and stroke colours, overprints; a CMYK custom colour as its CMYK equivalent
+% at its tint (tint 0 is the full colour).
 /g {/setgray load 2 array astore cvx /_fc exch def} bd
 /G {/setgray load 2 array astore cvx /_sc exch def} bd
 /k {/setcmykcolor load 5 array astore cvx /_fc exch def} bd
@@ -81,6 +87,9 @@ VCLegacy begin
 /XA {/setrgbcolor load 4 array astore cvx /_sc exch def} bd
 /_tint {1 exch sub /_t exch def pop 4 {_t mul 4 1 roll} repeat} bd
 /x {_tint k} bd /X {_tint K} bd
+% An RGB custom colour (type 1) at its tint, mixed toward white.
+/_rgbtint {pop 1 exch sub /_t exch def pop 3 {1 exch sub _t mul 1 exch sub 3 1 roll} repeat} bd
+/Xx {_rgbtint Xa} bd /XX {_rgbtint XA} bd
 /O {1 eq /_fo exch def} bd /R {1 eq /_so exch def} bd
 /w {setlinewidth} bd /J {setlinecap} bd /j {setlinejoin} bd /M {setmiterlimit} bd /d {setdash} bd
 % Gradients (3.5): definitions are skipped; an instance fills with the colour set before it

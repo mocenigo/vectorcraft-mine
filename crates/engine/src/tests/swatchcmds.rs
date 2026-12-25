@@ -274,6 +274,139 @@ fn add_used_colors_global_leaves_registration_links_alone() {
     assert_eq!(fill(&s, plain), Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(name), tint: 1.0 });
 }
 
+/// A `swatch` that is neither a string nor null is an error in the commands that take a paint and in
+/// `library.add`, also when another paint or an edit is given with it. The document, its undo
+/// history and the paint for new art stay as they were.
+#[test]
+fn a_swatch_that_is_not_a_string_is_refused_next_to_another_paint() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Plain", "color": "#123456"}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let live = run(&mut s, "livePaint.make", json!({"ids": [a.0]}))["id"].clone();
+    let plain = rect_filled(&mut s, json!({"color": "#123456"}));
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
+    rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let calls = [
+        ("paint.setFill", json!({"swatch": 5, "color": "#ff0000"})),
+        ("paint.setFill", json!({"swatch": ["Plain"], "none": true})),
+        ("paint.setStroke", json!({"swatch": {}, "gradient": {}})),
+        ("paint.setStroke", json!({"swatch": false, "opacity": 40})),
+        ("appearance.setItem", json!({"index": 0, "swatch": 5, "opacity": 40})),
+        ("livePaint.fill", json!({"group": live, "point": [5, 5], "swatch": 5})),
+        ("livePaint.strokeEdge", json!({"group": live, "point": [5, 0], "swatch": 5, "width": 3})),
+        ("swatch.new", json!({"name": "New", "swatch": 5})),
+        ("swatch.new", json!({"colors": ["#ff0000"], "swatch": 5})),
+        ("swatch.new", json!({"name": "New", "pattern": dots, "swatch": 5})),
+        ("swatch.edit", json!({"name": "Plain", "paint": {"swatch": 5, "color": "#ff0000"}})),
+        ("swatch.edit", json!({"name": dots, "paint": {"swatch": 5, "pattern": dots}})),
+        ("shapeBuilder.merge", json!({"ids": [plain.0, b.0], "points": [[2, 5], [8, 5]], "fill": {"swatch": 5, "color": "#ff0000"}})),
+        ("library.add", json!({"kind": "fillColor", "swatch": 5, "color": "#ff0000"})),
+        ("library.add", json!({"kind": "fillColor", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "graphic", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "fillGradient", "swatch": 5})),
+        ("library.add", json!({"kind": "fillPattern", "ids": [tiled.0], "swatch": 5})),
+    ]
+    .map(|(cmd, p)| (cmd.to_string(), p, "`swatch` must be a string".to_string()));
+    let before = s.paint.clone();
+    let wrong = crate::tests::not_refused(&mut s, &calls);
+    assert!(wrong.is_empty(), "not refused: {wrong:#?}");
+    assert_eq!(s.paint, before);
+    assert_eq!(run(&mut s, "library.list", json!({}))["libraries"], json!([]), "no library was made for a refused item");
+}
+
+/// A null `swatch` is treated as omitted. A placed gradient keeps its vector, and `span` places
+/// a gradient. `paint.setFill` refuses a `tint` without a swatch, and `swatch.new` applies the
+/// `tint` to the swatch linked by the current fill when it has one.
+#[test]
+fn a_null_swatch_reads_as_one_left_out() {
+    let mut s = session();
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "global": true}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let points = json!([{"at": [2, 3], "color": "#ff0000"}, {"at": [8, 4], "color": "#0000ff"}]);
+    for params in [
+        json!({"gradient": {"start": [2, 3], "end": [8, 4]}}),
+        json!({"gradient": {}, "span": "selection"}),
+        json!({"gradient": {"kind": "freeform", "freeform": {"points": points}}}),
+    ] {
+        run(&mut s, "paint.setFill", params.clone());
+        let want = fill(&s, a);
+        assert!(matches!(&want, Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some()), "{params} places the gradient");
+        run(&mut s, "edit.undo", json!({}));
+        let mut with_null = params;
+        with_null["swatch"] = Value::Null;
+        run(&mut s, "paint.setFill", with_null);
+        assert_eq!(fill(&s, a), want);
+    }
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"swatch": null, "tint": 50, "color": "#ff0000"})).is_err(), "a tint without a swatch");
+    assert!(s.execute("swatch.new", &json!({"swatch": null, "tint": 50})).is_err(), "a tint of a gradient fill");
+    let shape = json!({"ids": [a.0], "points": [[2, 5]], "fill": {"swatch": null}});
+    assert!(s.execute("shapeBuilder.merge", &shape).is_err(), "a fill that gives no paint");
+    let span = s.execute("paint.setFill", &json!({"swatch": "Sunset", "span": "selection"}));
+    assert!(span.is_err_and(|e| e.to_string().contains("not a swatch")), "a gradient swatch has no span");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"swatch": "Teal"}));
+    let name = run(&mut s, "swatch.new", json!({"swatch": null, "tint": 50}))["name"].as_str().unwrap().to_string();
+    assert!(matches!(&doc(&s).swatch(&name).unwrap().paint, Paint::Solid { swatch: Some(l), tint, .. } if l == "Teal" && *tint == 0.5));
+}
+
+/// With a null `swatch`, `library.add` adds the same selected paint or explicit color as when
+/// `swatch` is omitted.
+#[test]
+fn library_add_with_a_null_swatch_adds_the_same_paint() {
+    let mut s = session();
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let solid = rect_filled(&mut s, json!({"color": "#123456"}));
+    let ramp = rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
+    let library = |s: &mut Session, p: Value| {
+        run(s, "library.add", p);
+        let got = run(s, "library.get", json!({}));
+        run(s, "library.delete", json!({}));
+        got
+    };
+    for params in [
+        json!({"kind": "fillColor", "ids": [solid.0]}),
+        json!({"kind": "fillGradient", "ids": [ramp.0]}),
+        json!({"kind": "fillPattern", "ids": [tiled.0]}),
+        json!({"kind": "fillColor", "color": "#abcdef"}),
+    ] {
+        let want = library(&mut s, params.clone());
+        let mut with_null = params.clone();
+        with_null["swatch"] = Value::Null;
+        assert_eq!(library(&mut s, with_null), want, "{params}");
+    }
+}
+
+/// A saved step plays with a null `tint` read as left out, also next to a null `swatch`. A direct
+/// call refuses the null `tint`.
+#[test]
+fn a_saved_paint_step_with_a_null_swatch_and_tint_still_plays() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let step = json!({"ids": [a.0], "color": "#ff0000", "swatch": null, "tint": null});
+    assert!(s.execute("paint.setFill", &step).is_err());
+    s.replay("paint.setFill", &step).unwrap();
+    assert_eq!(fill(&s, a), Paint::solid(Color::from_hex("#ff0000").unwrap()));
+}
+
+/// A pattern has no tints, with or without an entry in the Swatches panel.
+#[test]
+fn a_tint_of_a_pattern_without_a_swatch_entry_is_refused() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [a.0], "edit": false}))["name"].as_str().unwrap().to_string();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove_swatch(&dots);
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": dots, "tint": 50})).is_err());
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": dots}));
+    assert!(matches!(fill(&s, a), Paint::Pattern { pattern, .. } if pattern == dots));
+}
+
 #[test]
 fn unused_matches_links_tints_colors_gradients_and_patterns_exactly() {
     let mut s = session();
@@ -537,6 +670,45 @@ fn edit_color_group_with_its_own_color_keys_keeps_the_colors() {
     assert_eq!(colors(&s)[0], nudged);
 }
 
+/// `swatch.edit` with the swatch's own name, color, mode and flags, or with the paint a gradient swatch has, records no
+/// undo step; another name, color, mode or flag is one.
+#[test]
+fn editing_a_swatch_to_what_it_is_records_no_step() {
+    let mut s = session();
+    let color = json!({"model": "cmyk", "c": 0.1, "m": 0.9, "y": 0.7, "k": 0.4});
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": color, "global": true}));
+    let r = rect_filled(&mut s, json!({"swatch": "Ink"}));
+    let Paint::Gradient(sunset) = doc(&s).swatch("Sunset").unwrap().paint.clone() else { panic!("a gradient swatch") };
+    let gradient = json!({"name": "Sunset", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&sunset), "keepModel": true}});
+    run(&mut s, "swatch.edit", gradient.clone());
+    let undo = undo_len(&s);
+    run(&mut s, "swatch.edit", gradient);
+    let own = json!({"name": "Ink", "newName": "Ink", "color": color, "mode": "cmyk", "global": true, "spot": false});
+    assert_eq!(run(&mut s, "swatch.edit", own.clone()), json!({"name": "Ink", "relinked": 0}));
+    assert_eq!(undo_len(&s), undo);
+    for (key, value) in [("mode", json!("rgb")), ("color", json!("#00ff00")), ("spot", json!(true)), ("newName", json!("Deep Ink"))] {
+        let mut p = own.clone();
+        p[key] = value;
+        run(&mut s, "swatch.edit", p);
+        assert_eq!(undo_len(&s), undo + 1, "{key} is a step");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let linked = fill(&s, r);
+    assert!(matches!(&linked, Paint::Solid { swatch: Some(name), .. } if name == "Ink"), "the art stays linked");
+    // Linked art that shows another color than its swatch takes the swatch's color, as a step.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.map_solid_paints(&mut |c, link, _| {
+        let ink = link.as_deref() == Some("Ink");
+        if ink {
+            *c = Color::cmyk(0.0, 0.5, 0.0, 0.0);
+        }
+        ink
+    });
+    assert_ne!(fill(&s, r), linked);
+    assert_eq!(run(&mut s, "swatch.edit", own)["relinked"], 1);
+    assert_eq!((fill(&s, r), undo_len(&s)), (linked, undo + 1));
+}
+
 #[test]
 fn edit_color_group_with_a_null_removes_that_swatch() {
     let mut s = session();
@@ -549,6 +721,81 @@ fn edit_color_group_with_a_null_removes_that_swatch() {
     run(&mut s, "swatch.editGroup", json!({"group": "Mine", "colors": ["#ff0000", "#0000ff", null]}));
     assert_eq!(undo_len(&s), undo + 1, "a null past the swatches removes nothing and records no step");
     assert!(s.execute("swatch.editGroup", &json!({"group": "Mine", "colors": ["#ff0000", "nope"]})).is_err());
+}
+
+/// A session with the global swatch "Ink" (red) and two tint swatches of it: "Ink 70%", ungrouped,
+/// and "Ink 40%", in the group "Inks" ahead of its base.
+fn ink_group() -> Session {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true}));
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 70}));
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 40}));
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink 40%", "Ink"]}));
+    assert_eq!(names(&s, Some("Inks")), ["Ink 40%", "Ink"]);
+    s
+}
+
+fn swatch_paint(s: &Session, name: &str) -> Paint {
+    doc(s).swatch(name).unwrap().paint.clone()
+}
+
+/// `swatch.editGroup` gives each swatch the color at its place: a tint swatch given the color it
+/// has keeps it, unlinked, when its base takes another color. A tint swatch outside the group and
+/// art linked to the base follow the base.
+#[test]
+fn edit_color_group_keeps_the_color_given_to_a_tint_swatch() {
+    let mut s = ink_group();
+    let art = rect_filled(&mut s, json!({"swatch": "Ink", "tint": 40}));
+    let ink_tint = |color: Color, tint: f32| Paint::Solid { color: color.tinted(tint), swatch: Some("Ink".into()), tint };
+    let (red, blue) = (Color::from_hex("#ff0000").unwrap(), Color::from_hex("#0000ff").unwrap());
+    let own = red.tinted(0.4);
+    assert_eq!(swatch_paint(&s, "Ink 40%"), ink_tint(red, 0.4));
+    let key = vectorcraft_color::recolor::ColorKey::of(&own).to_string();
+    let before = doc(&s).clone();
+    let undo = undo_len(&s);
+    let r = run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, "#0000ff"]}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own), "the group shows the colors given");
+    assert_eq!(swatch_paint(&s, "Ink"), Paint::solid(blue));
+    assert_eq!(swatch_paint(&s, "Ink 70%"), ink_tint(blue, 0.7), "a tint swatch outside the group follows");
+    assert_eq!(fill(&s, art), ink_tint(blue, 0.4), "linked art follows");
+    assert_eq!(r["relinked"], 2, "the art and the ungrouped tint swatch");
+    assert_eq!(undo_len(&s), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(*doc(&s), before);
+}
+
+/// A base that is not global changes no linked art, and its tint swatch keeps the color given to it
+/// the same way: a later edit of the base leaves it alone.
+#[test]
+fn edit_color_group_unlinks_a_tint_swatch_of_a_base_that_is_not_global() {
+    let mut s = ink_group();
+    let art = rect_filled(&mut s, json!({"swatch": "Ink", "tint": 40}));
+    let painted = fill(&s, art);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatch_mut("Ink").unwrap().global = false;
+    let own = swatch_paint(&s, "Ink 40%").color().unwrap();
+    let key = vectorcraft_color::recolor::ColorKey::of(&own).to_string();
+    run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, "#0000ff"]}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
+    assert_eq!(fill(&s, art), painted, "art of a base that is not global stays");
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "global": true, "color": "#00ff00"}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
+}
+
+/// A tint swatch of a rewritten group keeps its link while its base keeps its color, and loses it,
+/// not its color, when its base is removed.
+#[test]
+fn edit_color_group_unlinks_a_tint_swatch_only_when_its_base_changes() {
+    let mut s = ink_group();
+    let tint = swatch_paint(&s, "Ink 40%");
+    let own = tint.color().unwrap();
+    let key = vectorcraft_color::recolor::ColorKey::of(&own).to_string();
+    // A new color added to the group rewrites it without a change to the base.
+    run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, "#ff0000", "#00ff00"]}));
+    assert_eq!(names(&s, Some("Inks")).len(), 3);
+    assert_eq!(swatch_paint(&s, "Ink 40%"), tint, "still linked to its base");
+    run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, null, "#00ff00"]}));
+    assert!(doc(&s).swatch("Ink").is_none());
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
 }
 
 #[test]
@@ -859,4 +1106,22 @@ fn rgb_documents_keep_colours_as_given_and_edits_keep_the_source_model() {
     run(&mut s, "select.set", json!({"ids": [a.0, c.0, b.0]}));
     run(&mut s, "edit.colors.blendFrontToBack", json!({}));
     assert!(matches!(fill(&s, c).color(), Some(Color::Rgb { .. })));
+}
+
+#[test]
+fn malformed_swatch_parameters_leave_the_document_unchanged() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name":"Brick","color":"#ff0000"}));
+    let before = undo_len(&s);
+    for (command, params, key) in [
+        ("swatch.new", json!({"color":"#f00","mode":5}), "mode"),
+        ("swatch.new", json!({"color":"#f00","group":5}), "group"),
+        ("swatch.edit", json!({"name":"Brick","color":"#0f0","mode":5}), "mode"),
+        ("swatch.newGroup", json!({"colors":"#f00"}), "colors"),
+        ("swatch.newGroup", json!({"swatches":["Brick", 5]}), "swatches"),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{command}: {error}");
+        assert_eq!(undo_len(&s), before, "{command}: {params}");
+    }
 }

@@ -923,6 +923,65 @@ fn shape_modes_keep_the_precision_for_a_group_among_other_objects() {
     assert!((craft_pathops::area(&path, rule) - (10_000.0 - 200.0)).abs() < 1.0, "the thicker member cuts a notch");
 }
 
+/// A group whose union is empty still occupies its position for Intersect and Minus. A group
+/// of lines keeps the Outline Stroke hint. An empty result leaves the art and history intact.
+#[test]
+fn shape_modes_keep_a_group_with_an_empty_union_as_an_operand() {
+    fn bars_of(s: &mut Session) -> u64 {
+        let ids = [rect(s, -10.0, 20.0, 120.0, 0.5), rect(s, -10.0, 70.0, 120.0, 0.5)];
+        s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+    fn lines_of(s: &mut Session) -> u64 {
+        let ids = [
+            s.execute("shape.line", &json!({"x1": -10, "y1": 20, "x2": 110, "y2": 20})).unwrap()["id"].as_u64().unwrap(),
+            s.execute("shape.line", &json!({"x1": -10, "y1": 70, "x2": 110, "y2": 70})).unwrap()["id"].as_u64().unwrap(),
+        ];
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    type Build = fn(&mut Session) -> u64;
+    // The group builder, its name, the operation, whether the group is behind the square,
+    // and whether the error names Outline Stroke.
+    let cases: [(Build, &str, &str, bool, bool); 6] = [
+        (bars_of, "bars", "intersect", false, false),
+        (bars_of, "bars", "minusFront", true, false),
+        (bars_of, "bars", "minusBack", false, false),
+        (lines_of, "lines", "intersect", false, true),
+        (lines_of, "lines", "minusFront", true, true),
+        (lines_of, "lines", "minusBack", false, true),
+    ];
+    for (build, what, op, behind, named) in cases {
+        let mut s = session();
+        let (back, front) = if behind {
+            let group = build(&mut s);
+            (group, rect(&mut s, 0.0, 0.0, 100.0, 100.0).0)
+        } else {
+            let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0).0;
+            (square, build(&mut s))
+        };
+        s.execute("select.set", &json!({"ids": [back, front]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute(&format!("object.pathfinder.{op}"), &json!({"precision": 1}));
+        let Err(error) = result else { panic!("{what}, {op} should find an empty result: {result:?}") };
+        let error = error.to_string();
+        assert!(error.contains("produced an empty result"), "{what}, {op}: {error}");
+        assert_eq!(error.contains("Outline Stroke"), named, "{what}, {op}: {error}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{what}, {op}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}, {op}");
+    }
+
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let group = bars_of(&mut s);
+    s.execute("select.set", &json!({"ids": [square.0, group]})).unwrap();
+    let result = ids(&s.execute("object.pathfinder.exclude", &json!({"precision": 1})).unwrap());
+    let [only] = result.as_slice() else { panic!("Exclude should keep only the square: {result:?}") };
+    assert!((area_of(&s, *only) - 10_000.0).abs() < 1.0, "Exclude leaves the empty group out");
+}
+
 /// A path of 3,000 chords through one center: every pair of their bounds overlaps there, so the
 /// path is too complex to combine on its own.
 fn too_complex_star(s: &mut Session) -> NodeId {
@@ -1760,6 +1819,95 @@ fn split_into_grid_cells() {
     assert!(s.execute("object.path.splitIntoGrid", &json!({"rows": 0})).is_err());
 }
 
+/// Synthetic fractional origins must not turn zero requested cell sizes into positive cells.
+#[test]
+fn split_into_grid_refuses_zero_cells_before_adding_fractional_origin() {
+    for params in [
+        json!({"rows": 2, "columns": 1, "rowGutter": 12, "totalHeight": 12}),
+        json!({"rows": 2, "columns": 1, "rowGutter": 12, "height": 0}),
+        json!({"rows": 1, "columns": 2, "columnGutter": 12, "totalWidth": 12}),
+        json!({"rows": 1, "columns": 2, "columnGutter": 12, "width": 0}),
+    ] {
+        let mut s = session();
+        let original = rect(&mut s, 4.1, 4.1, 100.0, 100.0);
+        let before = history(&s);
+        let selected = s.doc().unwrap().selection.objects.clone();
+        let result = s.execute("object.path.splitIntoGrid", &params);
+        assert!(result.is_err(), "zero-sized grid unexpectedly accepted: {params}: {result:?}");
+        assert!(s.doc().unwrap().doc.node(original).is_some());
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+        assert_eq!(history(&s), before);
+        assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
+    }
+}
+
+/// Split Into Grid with the same numbers for the rows, then for the columns, on a 100 pt square at
+/// `origin`: each session and what the command gave.
+fn grid_each_way(origin: f64, n: u32, gutter: f64, key: &str, value: f64) -> [(Session, NodeId, Value, Result<Value>); 2] {
+    let (across, down) = if key == "size" { ("width", "height") } else { ("totalWidth", "totalHeight") };
+    let mut rows = json!({"rows": n, "columns": 1, "gutter": gutter});
+    rows[down] = json!(value);
+    let mut columns = json!({"rows": 1, "columns": n, "gutter": gutter});
+    columns[across] = json!(value);
+    [rows, columns].map(|params| {
+        let mut s = session();
+        let original = rect(&mut s, origin, origin, 100.0, 100.0);
+        let result = s.execute("object.path.splitIntoGrid", &params);
+        (s, original, params, result)
+    })
+}
+
+/// Cells with no room but what rounding leaves are refused, and so are cells smaller than the
+/// rounding of the coordinates they lie at, whose edges would meet.
+#[test]
+fn split_into_grid_refuses_cells_lost_to_rounding() {
+    for (origin, n, gutter, key, value) in [
+        // 3 * 0.3 rounds below 0.9, which leaves the four cells a size of about 3e-17.
+        (4.1, 4, 0.3, "total", 0.9),
+        (0.0, 4, 0.3, "total", 0.9),
+        (-0.45, 4, 0.3, "total", 0.9),
+        (-4.1, 4, 0.3, "total", 0.9),
+        (4.1, 2, 12.0, "size", 1e-15),
+        // The first cell has a size at 0, and the last has none at 588.
+        (0.0, 50, 12.0, "total", 588.0000000000012),
+        // Coordinates near 3e6, which the canvas holds, are about 4.7e-10 pt apart.
+        (3e6, 4, 12.0, "size", 1.5e-10),
+        (-3e6, 4, 12.0, "size", 1.5e-10),
+    ] {
+        for (s, original, params, result) in grid_each_way(origin, n, gutter, key, value) {
+            assert!(result.is_err(), "cells with no size at {origin}: {params}: {result:?}");
+            let st = s.doc().unwrap();
+            assert!(st.doc.node(original).is_some() && st.selection.objects == [original], "{origin}: {params}");
+        }
+    }
+}
+
+/// Small cells that the coordinates can hold are made, each with a size.
+#[test]
+fn split_into_grid_keeps_small_cells() {
+    for (origin, n, gutter, key, value) in [
+        (4.1, 2, 12.0, "size", 1e-9),
+        (-4.1, 2, 12.0, "size", 1e-9),
+        (0.0, 4, 0.3, "total", 0.900000001),
+        (4.1, 4, 0.3, "total", 0.900000001),
+        (-0.45, 500, 0.0, "total", 1e-9),
+        (3e6, 2, 12.0, "size", 1e-6),
+        (-3e6, 2, 12.0, "size", 1e-6),
+        // Cells far smaller than their gutter, by their size and by the total it makes.
+        (-2e6, 2, 4e6, "size", 1e-9),
+        (-2e6, 2, 4e6, "total", 4000000.000000002),
+    ] {
+        for (s, _, params, result) in grid_each_way(origin, n, gutter, key, value) {
+            let cells = ids(&result.unwrap_or_else(|e| panic!("{origin}: {params}: {e}")));
+            assert_eq!(cells.len(), n as usize, "{origin}: {params}");
+            for id in cells {
+                let b = bounds(&s, id);
+                assert!(b.x1 > b.x0 && b.y1 > b.y0, "{origin}: {params}: {b:?}");
+            }
+        }
+    }
+}
+
 /// Split Into Grid's documented options: a gutter for the rows and one for the columns, the size
 /// of each row and column or of the whole grid, and guides along the row and column edges. Several
 /// selected paths give one grid over them all, painted as the topmost one, where it was.
@@ -2351,6 +2499,117 @@ fn divide_objects_below_cuts() {
     assert!((total - 10000.0).abs() < 1.0);
 }
 
+/// Runs Divide Objects Below on `cutter`, a path on top of the objects of the paths `below`. Returns
+/// the areas of the pieces, smallest first, or the error; the cutter is gone or still there.
+fn divided(below: &[&str], cutter: &str) -> std::result::Result<Vec<f64>, String> {
+    let mut s = session();
+    for d in below {
+        s.execute("path.create", &json!({ "d": d })).unwrap();
+    }
+    let cutter = NodeId(s.execute("path.create", &json!({ "d": cutter })).unwrap()["id"].as_u64().unwrap());
+    let before = s.doc().unwrap().doc.layers.clone();
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    match s.execute("object.path.divideObjectsBelow", &json!({})) {
+        Ok(r) => {
+            assert!(s.doc().unwrap().doc.node(cutter).is_none(), "the cutter is removed");
+            let mut areas: Vec<f64> = ids(&r).iter().map(|id| area_of(&s, *id)).collect();
+            areas.sort_by(f64::total_cmp);
+            Ok(areas)
+        }
+        Err(e) => {
+            assert_eq!(s.doc().unwrap().doc.layers, before, "the art stays as it is");
+            assert_eq!(s.doc().unwrap().selection.objects, [cutter]);
+            Err(e.to_string())
+        }
+    }
+}
+
+/// An open path cuts the objects below along the line that is drawn, not along a line between its ends.
+#[test]
+fn divide_objects_below_cuts_along_an_open_path() {
+    const SQUARE: &str = "M20 20h60v60h-60z";
+    let near = |got: std::result::Result<Vec<f64>, String>, want: &[f64], what: &str| {
+        let got = got.unwrap();
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.5), "{what}: {got:?}");
+    };
+    near(divided(&[SQUARE], "M0 40L100 40"), &[1200.0, 2400.0], "a horizontal line, whose bounds have no area");
+    near(divided(&[SQUARE], "M0 30L100 50"), &[1200.0, 2400.0], "a slanted line");
+    near(
+        divided(&[SQUARE], "M0 40L30 40L30 70L70 70L70 60L100 60"),
+        &[1000.0, 2600.0],
+        "a bent path, whose ends a line across the square would join",
+    );
+    let two = "M20 20h20v20h-20zM60 20h20v20h-20z";
+    near(divided(&[two], "M0 25L50 25"), &[100.0, 300.0, 400.0], "one of two parts; the other stays whole");
+    let crossed = "M20 20h60v60h-60zM30 30h40v40h-40z";
+    near(divided(&[crossed], "M0 50L100 50"), &[1800.0, 1800.0], "a fill with lines inside it");
+    // A curve that goes in and comes out on the left side, which the planar map misses (#14849).
+    near(divided(&["M40 10h20v80h-20z"], "M10 90C90 10 50 40 30 45"), &[200.3, 1399.7], "a curve that turns around inside");
+    near(divided(&[SQUARE], "M50 20L50 80L20 80L20 20L50 20"), &[1800.0, 1800.0], "an open path whose ends meet");
+}
+
+/// An open path that crosses itself inside an object cuts out its loop. The rest of the object has a
+/// hole there, and no lines along the parts of the path that lead to the loop and on from it.
+#[test]
+fn divide_objects_below_cuts_out_the_loop_of_an_open_path() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 60.0, 60.0);
+    let cutter = s.execute("path.create", &json!({"d": "M0 50L60 50L60 30L40 30L40 70"})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [cutter]})).unwrap();
+    let r = ids(&s.execute("object.path.divideObjectsBelow", &json!({})).unwrap());
+    let mut pieces: Vec<(f64, f64)> = r.iter().map(|id| (area_of(&s, *id), path_of(&s, *id).0.length())).collect();
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let expected = [(400.0, 80.0), (3200.0, 240.0 + 80.0)];
+    assert!(pieces.len() == 2 && pieces.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.1), "{pieces:?}");
+}
+
+/// An object that is too complex to cut stays as it is, with a warning when the path cuts another one
+/// and an error when it doesn't.
+#[test]
+fn divide_objects_below_says_when_an_object_is_too_complex() {
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let complex = rect(&mut s, 0.0, 200.0, 100.0, 100.0);
+    s.edit("zigzag", |d, _| {
+        let segments = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let edge = (0..=segments).map(|i| Point::new(100.0 * i as f64 / segments as f64, if i % 2 == 0 { 200.0 } else { 210.0 }));
+        let points: Vec<_> = edge.chain([Point::new(100.0, 300.0), Point::new(0.0, 300.0)]).collect();
+        let NodeKind::Path { path, .. } = &mut d.node_mut(complex).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::single(SubPath::polyline(&points, true));
+        Ok(())
+    })
+    .unwrap();
+    let zigzag = node(&s, complex);
+    let line = |s: &mut Session| {
+        let id = s.execute("path.create", &json!({"d": "M50 -10L50 310"})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        NodeId(id.as_u64().unwrap())
+    };
+    line(&mut s);
+    let r = s.execute("object.path.divideObjectsBelow", &json!({})).unwrap();
+    assert_eq!(ids(&r).len(), 2, "the square is cut");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("an object was not cut")), "{r}");
+    assert!(s.doc().unwrap().doc.node(square).is_none() && node(&s, complex) == zigzag);
+    s.execute("select.set", &json!({"ids": ids(&r).iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let cutter = line(&mut s);
+    let e = s.execute("object.path.divideObjectsBelow", &json!({})).unwrap_err().to_string();
+    assert!(!e.contains("cuts no object below it"), "{e}");
+    assert!(s.doc().unwrap().doc.node(cutter).is_some() && node(&s, complex) == zigzag);
+}
+
+/// A path that cuts nothing stays, and the error says so.
+#[test]
+fn divide_objects_below_keeps_a_path_that_cuts_nothing() {
+    let square = "M20 20h60v60h-60z";
+    for cutter in ["M0 10L100 10", "M0 50L50 50", "M0 20L100 20", "M0 0h100v100h-100z", "M90 90h5v5h-5z"] {
+        let e = divided(&[square], cutter).unwrap_err();
+        assert!(e.contains("cuts no object below it"), "{cutter}: {e}");
+    }
+    // An object that isn't cut stays beside one that is.
+    assert_eq!(divided(&[square, "M200 0h10v10h-10z"], "M0 50L100 50").unwrap().len(), 2);
+}
+
 fn text(s: &mut Session, t: &str, size: f64) -> NodeId {
     let r = s.execute("text.create", &json!({"x": 10, "y": 50, "text": t, "size": size})).unwrap();
     NodeId(r["id"].as_u64().unwrap())
@@ -2447,6 +2706,7 @@ fn create_outlines_keeps_the_objects_own_effects_on_the_group() {
     let g = node(&s, r[0]);
     assert_eq!(g.appearance.effects, own.effects, "the group holds the object's effects as they were");
     let ch = g.children().unwrap();
+    assert_eq!(ch.len(), 3, "the path of the whole outline and the two glyphs");
     assert!(ch.iter().all(|c| c.appearance.effects.is_empty()), "no piece takes the object's effects");
     let rows: Vec<_> = ch.iter().filter(|c| c.appearance.items == own.items).collect();
     assert_eq!(rows.len(), 1, "one path of the whole outline paints the object's fill");
@@ -2475,6 +2735,34 @@ fn create_outlines_keeps_the_objects_transparency_and_opacity_mask() {
     let g = node(&s, r[0]);
     assert_eq!(look(&g), look(&before));
     assert_eq!(g.extras().mask, before.extras().mask, "the group keeps the type's opacity mask");
+}
+
+/// Create Outlines and Expand of a group leave its hidden type hidden, its locked type locked and
+/// its other type shown and unlocked, in one undo step.
+#[test]
+fn outlining_grouped_type_keeps_it_hidden_or_locked() {
+    let states = [(true, false), (false, false), (true, true), (false, true)];
+    for command in ["type.createOutlines", "object.expand"] {
+        let mut s = session();
+        let texts = states.map(|_| text(&mut s, "Hi", 36.0));
+        s.execute("select.set", &json!({"ids": texts.map(|t| t.0)})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for (t, (visible, locked)) in texts.iter().zip(states) {
+            let n = d.node_mut(*t).unwrap();
+            (n.visible, n.locked) = (visible, locked);
+        }
+        let before = node(&s, group);
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute(command, &json!({})).unwrap();
+        let after = node(&s, group);
+        let members = after.children().unwrap();
+        assert!(members.iter().all(|c| c.extras().type_outlines && !c.children().unwrap().is_empty()), "{command}: all four are outlined");
+        assert_eq!(members.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>(), states, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, group), before, "{command}");
+    }
 }
 
 /// Colour bitmap glyphs (emoji) become embedded images where they sat; glyphs showing one image

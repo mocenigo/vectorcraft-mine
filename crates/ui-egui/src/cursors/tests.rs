@@ -65,6 +65,25 @@ fn app_image(c: Cursor, scale: f32, standard: bool) -> craft::ui::runtime::curso
     image.unwrap_or_else(|| panic!("{c:?} has no image at {scale}"))
 }
 
+/// A selected anchor fills the square badge while the arrow body remains the hollow pointer.
+#[test]
+fn hovering_a_path_anchor_keeps_the_arrow_white_and_marks_its_selection() {
+    let scale = 4.0;
+    let body = |image: &craft::ui::runtime::cursor::CursorBitmap, dx: usize, dy: usize| -> [u8; 4] {
+        let [hx, hy] = image.hotspot.map(usize::from);
+        let at = ((hy + dy) * usize::from(image.size[0]) + hx + dx) * 4;
+        image.rgba[at..at + 4].try_into().unwrap()
+    };
+    let hollow = app_image(Cursor::ArrowHollow, scale, true);
+    let unselected = app_image(Cursor::DirectAnchor, scale, true);
+    let selected = app_image(Cursor::DirectAnchorSelected, scale, true);
+    let (arrow_x, arrow_y) = (12, 28);
+    assert_eq!(body(&hollow, arrow_x, arrow_y), [255; 4]);
+    assert_eq!(body(&unselected, arrow_x, arrow_y), body(&hollow, arrow_x, arrow_y));
+    assert_eq!(body(&selected, arrow_x, arrow_y), body(&hollow, arrow_x, arrow_y));
+    assert_ne!(unselected.rgba, selected.rgba, "the square still shows whether the anchor is selected");
+}
+
 /// The width and height in pixels of what `image` draws.
 fn drawn_size(image: &craft::ui::runtime::cursor::CursorBitmap) -> [u16; 2] {
     let whole = egui::CustomCursorImage { rgba: image.rgba.clone(), size: image.size, hotspot: image.hotspot };
@@ -141,6 +160,13 @@ fn a_tools_move_resize_grab_and_not_allowed_cursors_are_drawn_like_its_own() {
         .textures_delta
         .clear();
     assert!(matches!(tool_cursor(Cursor::Busy), cb::Cursor::System(_)), "the wait pointer stays the system's");
+}
+
+/// The Hand cursor is an open hand and the grabbing one a closed hand, with no button held.
+#[test]
+fn the_grabbing_hand_is_closed() {
+    let (open, closed) = (app_image(Cursor::Hand, 2.0, false), app_image(Cursor::HandGrab, 2.0, false));
+    assert_ne!(open.rgba, closed.rgba);
 }
 
 /// The Selection and Direct Selection arrows, the Hand, the drawing crosshair and a tool cursor draw in black and

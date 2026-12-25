@@ -109,6 +109,7 @@ fn two_colours_give_a_two_colour_palette() {
         let colors: Vec<&str> = pv["colors"].as_array().unwrap().iter().map(|c| c["color"].as_str().unwrap()).collect();
         assert_eq!(colors.len(), 2, "{format}: {colors:?}");
         assert!(colors.contains(&"#ff0000") && colors.contains(&"#0000ff"));
+        // test-lint: allow all-unguarded colors above holds one entry for each of these rows, and its length is checked
         assert!(pv["colors"].as_array().unwrap().iter().all(|c| c["webSafe"] == true && c["transparent"] == false));
     }
     // PNG-8 of two colours is one bit per pixel.
@@ -272,7 +273,7 @@ fn jpeg_size_grows_with_quality() {
     // `image` crate misreads some optimised Huffman tables).
     let st = cmd::webexport::WebSettings { format: cmd::webexport::WebFormat::Jpg, quality: 90, matte: "#ffff00".into(), ..Default::default() };
     let doc = &t.doc().unwrap().doc;
-    let r = cmd::webexport::render(doc, &st).unwrap();
+    let r = cmd::webexport::render(doc, &st, false).unwrap();
     let o = cmd::webexport::preview_image(doc, &r.rgba, r.width, r.height, &st).unwrap();
     assert_eq!(o.bytes, cmd::webexport::optimize(doc, &r.rgba, r.width, r.height, &st).unwrap().bytes, "the file is the one Save writes");
     let (px, w, h) = cmd::webexport::decode(&o).unwrap();
@@ -384,6 +385,40 @@ fn slices_give_one_image_each_and_a_page() {
     assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
 }
 
+/// An image of the art's bounds holds the slice of an object in a template sublayer of a filled layer,
+/// blank, as the image leaves the object out.
+#[test]
+fn a_slice_on_template_art_is_in_the_image() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node, NodeKind};
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [0.0, 0.0, 10.0, 10.0], "#ff8800");
+    let notes = rect(&mut s, [200.0, 0.0, 30.0, 20.0], "#336699");
+    run(&mut s, "object.slice.make", json!({"ids": [notes]}));
+    s.edit("Template", |d, _| {
+        let id = d.alloc_id();
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        let children = layer.children_mut().unwrap();
+        let at = children.iter().position(|c| c.id.0 == notes).unwrap();
+        let mut sublayer = Node::layer(id, "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children: held, template, .. } = &mut sublayer.kind {
+            *template = true;
+            held.push(children.remove(at));
+        }
+        children.push(Arc::new(sublayer));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "object.slice.select", json!({"slices": [notes]}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"slices": "selected", "clipToArtboard": false, "format": "png24"})));
+    assert_eq!(f.len(), 1);
+    let image = pixels(&f[0].1);
+    assert_eq!(image.dimensions(), (30, 20));
+    assert_eq!(image.pixels().filter(|p| p.0[3] != 0).count(), 0, "the slice shows no template art");
+}
+
 /// Save for Web writes the image of a slice named after a Windows device (`aux`, `NUL`, `COM1`…)
 /// with a `-` after the device name, on every platform.
 #[test]
@@ -485,6 +520,103 @@ fn explicit_artboards_and_unclipped_art_keep_their_pixels_and_dimensions() {
     assert_eq!(full.get_pixel(80, 8).0, [0, 0, 0, 0]);
 }
 
+/// An image of an artboard draws the artboard's background color behind the art, as
+/// `document.export` does; `includeArtboardFill: false` and an image of the art alone leave it out.
+#[test]
+fn an_artboard_is_drawn_with_its_background_color() {
+    let mut s = session(60.0, 40.0);
+    rect(&mut s, [10.0, 10.0, 10.0, 10.0], "#0000ff");
+    rect(&mut s, [40.0, 20.0, 10.0, 10.0], "#0000ff");
+    run(&mut s, "artboard.new", json!({"x": 100, "y": 0, "width": 32, "height": 24}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "color": "#ff0000"}));
+    for format in ["gif", "png8", "png24"] {
+        let img = pixels(&one(&mut s, json!({"format": format})));
+        assert_eq!(img.get_pixel(2, 2).0, [255, 0, 0, 255], "{format}: the color");
+        assert_eq!(img.get_pixel(15, 15).0, [0, 0, 255, 255], "{format}: the art over it");
+        let img = pixels(&one(&mut s, json!({"format": format, "includeArtboardFill": false})));
+        assert_eq!(img.get_pixel(2, 2)[3], 0, "{format}: left out");
+    }
+    let jpg = pixels(&one(&mut s, json!({"format": "jpg", "quality": 100, "optimized": false}))).get_pixel(2, 2).0;
+    assert!(jpg[0] > 240 && jpg[1] < 16 && jpg[2] < 16, "the color, not the matte: {jpg:?}");
+    let table = run(&mut s, "document.exportForWeb.preview", json!({"format": "gif"}));
+    assert!(table["colors"].as_array().unwrap().iter().any(|c| c["source"] == "#ff0000"), "{table}");
+    // The artboard without a color, and the art's own bounds.
+    let plain = pixels(&one(&mut s, json!({"format": "png24", "artboard": 1})));
+    assert_eq!(plain.get_pixel(2, 2)[3], 0);
+    let art = pixels(&one(&mut s, json!({"format": "png24", "clipToArtboard": false})));
+    assert_eq!(art.dimensions(), (40, 20));
+    assert_eq!(art.get_pixel(20, 15)[3], 0);
+    assert!(s.execute("document.exportForWeb", &json!({"includeArtboardFill": "no"})).is_err());
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "the document gains no layer");
+}
+
+/// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black draws the pure CMYK
+/// black of the art and of the artboard's background color as RGB black in the files, the preview
+/// and the color table file. `richBlack` overrides the preference for one call.
+#[test]
+fn black_output_rich_draws_pure_cmyk_black_as_rgb_black() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 40, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
+    // The art's color and the background's, which are the same black.
+    let black = |s: &mut Session, p: Value| {
+        let img = pixels(&one(s, p));
+        assert_eq!(img.get_pixel(10, 10), img.get_pixel(30, 10));
+        img.get_pixel(10, 10).0
+    };
+    let rgb_black = [0, 0, 0, 255];
+    let accurate = black(&mut s, json!({"format": "png24"}));
+    assert!(accurate[0] > 10, "a dark gray, not RGB black: {accurate:?}");
+    run(&mut s, "prefs.set", json!({"key": "blackOnScreen", "value": "rich"}));
+    assert_eq!(black(&mut s, json!({"format": "png24"})), accurate, "blackOnScreen does not change the files");
+    assert_eq!(black(&mut s, json!({"format": "png24", "richBlack": true})), rgb_black, "asked for in the call");
+    let gray = cmd::webexport::hex([accurate[0], accurate[1], accurate[2]]);
+    for (value, shown, other) in [("accurate", gray.as_str(), "#000000"), ("rich", "#000000", gray.as_str())] {
+        run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": value}));
+        let v = run(&mut s, "document.exportForWeb.preview", json!({"format": "gif"}));
+        let listed: Vec<&str> = v["colors"].as_array().unwrap().iter().filter_map(|c| c["source"].as_str()).collect();
+        assert!(listed.contains(&shown) && !listed.contains(&other), "{value}: {listed:?}");
+        let (_, table) = color_table_file(&mut s, json!({"format": "gif", "transparency": false}));
+        assert_eq!(cmd::webexport::hex([table[0], table[1], table[2]]), shown, "{value}: the color table file");
+    }
+    for format in ["gif", "png8", "png24"] {
+        assert_eq!(black(&mut s, json!({"format": format})), rgb_black, "{format}");
+    }
+    assert_eq!(black(&mut s, json!({"format": "png24", "richBlack": false})), accurate, "turned off in the call");
+    for id in ["document.exportForWeb", "document.exportForWeb.preview", "document.exportForWeb.saveColorTable", "webExport.optimizeToFileSize"] {
+        let e = s.execute(id, &json!({"richBlack": "yes", "desiredK": 100})).unwrap_err().to_string();
+        assert!(e.contains("`richBlack` must be true or false"), "{id}: {e}");
+    }
+}
+
+/// `document.exportForWeb` and `document.exportForWeb.saveColorTable` record the `richBlack` they
+/// used, so a replay writes the same file after the `blackOutput` preference has changed.
+#[test]
+fn a_replay_keeps_the_black_output_the_export_used() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    for id in ["document.exportForWeb", "document.exportForWeb.saveColorTable"] {
+        for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": before}));
+            let written = run(&mut s, id, json!({"format": "gif"}));
+            let (cmd, recorded) = s.journal.last().unwrap().clone();
+            assert_eq!((cmd.as_str(), &recorded["richBlack"]), (id, &json!(rich)), "{before}");
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": after}));
+            assert_ne!(run(&mut s, id, json!({"format": "gif"})), written, "{id}: the preference changes the file");
+            assert_eq!(s.replay(id, &recorded).unwrap(), written, "{id}: {before}");
+            // A value the call gives is recorded as given.
+            run(&mut s, id, json!({"format": "gif", "richBlack": rich}));
+            assert_eq!(s.journal.last().unwrap().1["richBlack"], rich, "{id}");
+        }
+    }
+}
+
 #[test]
 fn image_size_region_and_metadata() {
     let mut s = two_colours();
@@ -531,6 +663,69 @@ fn image_size_region_and_metadata() {
     assert!(!has(&one(&mut s, json!({"format": "gif", "metadata": "none"})), "Someone"));
     assert!(has(&one(&mut s, json!({"format": "gif"})), "Copyright: (c) Someone"));
     assert!(has(&one(&mut s, json!({"format": "jpg"})), "Copyright: (c) Someone"));
+}
+
+/// The File Info in the XMP packet of `file`.
+fn packet(file: &[u8]) -> Option<vectorcraft_pdf::FileInfo> {
+    let xmp = craft_image_codecs::decode(file).unwrap().meta.xmp?;
+    Some(vectorcraft_pdf::read_template(xmp.as_bytes()).unwrap())
+}
+
+/// A JPEG's XMP packet holds the File Info that Metadata keeps.
+#[test]
+fn a_jpegs_xmp_packet_follows_the_metadata_choice() {
+    let mut s = two_colours();
+    let info = json!({
+        "title": "Flags", "author": "Ann", "authorTitle": "Editor", "description": "Two flags", "keywords": ["red"], "rating": 3,
+        "copyrightStatus": "copyrighted", "copyrightNotice": "(c) Someone", "copyrightUrl": "https://example.com/rights",
+    });
+    run(&mut s, "file.info", info);
+    let copyright = vectorcraft_pdf::FileInfo {
+        copyrighted: Some(true),
+        copyright_notice: Some("(c) Someone".into()),
+        copyright_url: Some("https://example.com/rights".into()),
+        ..Default::default()
+    };
+    let contact = vectorcraft_pdf::FileInfo { author: Some("Ann".into()), ..copyright.clone() };
+    let all = vectorcraft_pdf::FileInfo {
+        title: Some("Flags".into()),
+        author_title: Some("Editor".into()),
+        description: Some("Two flags".into()),
+        keywords: Some(vec!["red".into()]),
+        rating: Some(3),
+        ..contact.clone()
+    };
+    for (choice, kept) in [("none", None), ("copyright", Some(copyright)), ("contact", Some(contact)), ("all", Some(all))] {
+        assert_eq!(packet(&one(&mut s, json!({"format": "jpg", "metadata": choice}))), kept, "{choice}");
+    }
+    // Nothing the choice keeps: no packet.
+    run(&mut s, "file.info", json!({"copyrightStatus": "unknown", "copyrightNotice": "", "copyrightUrl": ""}));
+    assert_eq!(packet(&one(&mut s, json!({"format": "jpg"}))), None);
+}
+
+/// A packet too long for a JPEG is left out of the images, and the export, the preview and Optimize
+/// to File Size say so. A choice that leaves the long field out, or another format, does not.
+#[test]
+fn a_packet_too_long_for_a_jpeg_is_left_out_with_a_warning() {
+    let mut s = two_colours();
+    run(&mut s, "file.info", json!({"description": "d".repeat(65_536), "copyrightNotice": "(c) Someone"}));
+    let warned = |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("too long for the XMP packet"));
+    let all = json!({"format": "jpg", "metadata": "all"});
+    let r = run(&mut s, "document.exportForWeb", all.clone());
+    assert!(warned(&r), "{}", r["warnings"]);
+    assert_eq!(packet(&files(&r)[0].1), None);
+    let r = run(&mut s, "document.exportForWeb.preview", all);
+    assert!(warned(&r), "{}", r["warnings"]);
+    // Optimize to File Size warns for the format it settles on: Auto takes GIF for two colors.
+    for (start, warns) in [("current", true), ("auto", false)] {
+        let p = json!({"format": "jpg", "metadata": "all", "desiredK": 1000, "startWith": start});
+        let r = run(&mut s, "webExport.optimizeToFileSize", p);
+        assert_eq!((r["format"] == "jpg", warned(&r)), (warns, warns), "{start}: {r}");
+    }
+    for fits in [json!({"format": "jpg"}), json!({"format": "png24", "metadata": "all"})] {
+        let r = run(&mut s, "document.exportForWeb", fits);
+        assert_eq!(r["warnings"], json!([]));
+    }
 }
 
 #[test]
@@ -1172,6 +1367,7 @@ fn optimize_to_file_size_measures_the_slices_as_use_says() {
     let r = optimize_to(&mut s, merge(&start, json!({"desiredK": (largest * 3 / 4) as f64 / 1024.0, "use": "eachSlice"})));
     let after = sizes(&mut s, &r["settings"]);
     assert_eq!(*after.iter().max().unwrap(), r["bytes"].as_u64().unwrap() as usize, "the largest slice file");
+    assert_eq!(after.len(), layout.len());
     assert!(r["achieved"].as_bool().unwrap() && after.iter().all(|n| *n <= r["targetBytes"].as_u64().unwrap() as usize), "{r}");
     let n = layout[0]["number"].as_u64().unwrap();
     let one_slice = written(&mut s, &merge(&start, json!({"slice": n})));
