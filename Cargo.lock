@@ -9751,7 +9751,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-engine-art"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-geom",
  "vectorcraft-color",
@@ -9763,7 +9763,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-engine-base"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "log",
  "thiserror 2.0.21",
@@ -9772,7 +9772,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-engine-test-support"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-geom",
  "craft-image-codecs",
@@ -9789,7 +9789,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-engine-tests-draw"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-cdr",
  "craft-geom",
@@ -9826,7 +9826,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-engine-tests-files"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "cfb",
  "craft-cdr",
@@ -9880,7 +9880,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-engine-tests-paint"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-cdr",
  "craft-geom",
@@ -9919,7 +9919,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-engine-tests-session"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-cdr",
  "craft-geom",
@@ -9986,7 +9986,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-eps-read"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-eps",
  "craft-geom",
@@ -10018,7 +10018,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-font"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "brotli 9.1.3",
  "craft-font-cff2",
@@ -10080,7 +10080,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-graph"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-geom",
  "craft-pathops",
@@ -10096,7 +10096,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-import"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft-cdr",
  "craft-codepage",
@@ -10471,7 +10471,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-ui-dialogs"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft",
  "craft-geom",
@@ -10542,7 +10542,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-ui-egui-tests"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "craft",
  "craft-geom",
@@ -10597,7 +10597,7 @@ dependencies = [
 
 [[package]]
 name = "vectorcraft-zip"
-version = "0.25.3"
+version = "0.27.0"
 dependencies = [
  "flate2",
  "vectorcraft-zip",
